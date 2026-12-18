@@ -6,7 +6,7 @@ on:
 
 jobs:
   train:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -17,8 +17,9 @@ jobs:
       - name: Install tools
         run: |
           pip install --upgrade pip
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install transformers sentencepiece protobuf gguf numpy
+          pip install typing-extensions sympy networkx jinja2 fsspec filelock numpy
+          pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          pip install transformers sentencepiece protobuf gguf safetensors
 
       - name: Train NeoRook from random weights
         run: |
@@ -88,7 +89,7 @@ jobs:
               if step % 10 == 0:
                   print(f"step {step}, loss {out.loss.item():.4f}")
 
-          model.save_pretrained("neorook_hf")
+          model.save_pretrained("neorook_hf", safe_serialization=False)
           EOF
           python train_neorook.py
 
