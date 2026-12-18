@@ -19,45 +19,88 @@ jobs:
           pip install --upgrade pip
           pip install typing-extensions sympy networkx jinja2 fsspec filelock numpy
           pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install transformers sentencepiece protobuf gguf safetensors
+          pip install transformers datasets sentencepiece protobuf gguf safetensors
 
       - name: Train NeoRook from random weights
         run: |
           cat << 'EOF' > train_neorook.py
+          import random
+          import urllib.request
           import torch
           from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
 
-          # Tokenizer dictionary only — NO pretrained weights
+          # Tokenizer dictionary only — NO pretrained model weights
           tokenizer = AutoTokenizer.from_pretrained(
               "hf-internal-testing/llama-tokenizer",
               use_fast=False
           )
           tokenizer.pad_token = tokenizer.unk_token
+          eos = tokenizer.eos_token
 
-          # Conversation training data (clean, no meta words)
-          pairs = [
-              ("Hello", "Hello! I am NeoRook, a small local AI."),
-              ("Hi", "Hi there! How can I help you today?"),
-              ("Who are you?", "I am NeoRook, a tiny AI trained from scratch."),
-              ("What are you?", "I am a small language model running offline."),
-              ("How are you?", "I am running well and ready to chat."),
-              ("Good morning", "Good morning! I hope you have a great day."),
-              ("What can you do?", "I can chat with you and answer simple questions."),
-              ("Tell me a story", "Once upon a time, a small fox walked through a quiet forest."),
-              ("What is a cat?", "A cat is a small animal with soft fur and sharp claws."),
-              ("What is a dog?", "A dog is a friendly animal that likes to run and play."),
-              ("Do you like music?", "Yes, music is pleasant and full of rhythm."),
-              ("Goodbye", "Goodbye! Talk to you again soon."),
-          ]
+          # Load natural conversations (no canned Q&A list)
+          pairs = []
+          try:
+              from datasets import load_dataset
+              ds = load_dataset("daily_dialog", split="train", trust_remote_code=True)
+              for row in ds:
+                  dialog = row["dialog"]
+                  for i in range(len(dialog) - 1):
+                      u = dialog[i].strip()
+                      a = dialog[i + 1].strip()
+                      if len(u) >= 2 and len(a) >= 2:
+                          pairs.append((u, a))
+              print("Loaded daily_dialog pairs:", len(pairs))
+          except Exception as e:
+              print("daily_dialog failed:", e)
 
-          lines = []
-          for q, a in pairs:
-              lines.append(f"user: {q}\nassistant: {a}\n")
-          text = "\n".join(lines * 60)
+          # Fallback to natural public text if dialogue download fails
+          if len(pairs) < 500:
+              print("Using fallback natural text...")
+              text = ""
+              urls = [
+                  "https://www.gutenberg.org/files/11/11-0.txt",
+                  "https://www.gutenberg.org/files/16/16-0.txt",
+                  "https://www.gutenberg.org/files/55/55-0.txt",
+              ]
+              for url in urls:
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                      data = urllib.request.urlopen(req, timeout=30).read(200000).decode("utf-8", errors="ignore")
+                      text += "\n" + data
+                  except Exception as e:
+                      print("download failed:", url, e)
+
+              lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) > 20]
+              for i in range(0, len(lines) - 1, 2):
+                  pairs.append((lines[i][:120], lines[i + 1][:120]))
+              print("Fallback pairs:", len(pairs))
+
+          random.seed(42)
+          random.shuffle(pairs)
+          pairs = pairs[:12000]
+
+          # Mask user prompt tokens: model learns only to produce assistant replies + EOS
+          encoded_examples = []
+          max_seq_len = 128
+          for u, a in pairs:
+              prompt = f"user: {u}\nassistant:"
+              answer = f" {a}{eos}"
+              p_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+              a_ids = tokenizer(answer, add_special_tokens=False)["input_ids"]
+              ids = (p_ids + a_ids)[:max_seq_len]
+              labels = ([-100] * len(p_ids) + a_ids)[:max_seq_len]
+              if any(x != -100 for x in labels):
+                  encoded_examples.append((ids, labels))
+
+          print("Encoded examples:", len(encoded_examples))
 
           tokenizer.chat_template = (
               "{% for message in messages %}"
-              "{{ message['role'] }}: {{ message['content'] }}\n"
+              "{% if message['role'] == 'user' %}"
+              "user: {{ message['content'] }}\n"
+              "{% elif message['role'] == 'assistant' %}"
+              "assistant: {{ message['content'] }}{{ eos_token }}\n"
+              "{% endif %}"
               "{% endfor %}"
               "{% if add_generation_prompt %}assistant: {% endif %}"
           )
@@ -75,36 +118,62 @@ jobs:
               eos_token_id=tokenizer.eos_token_id,
               pad_token_id=tokenizer.pad_token_id,
               unk_token_id=tokenizer.unk_token_id,
+              attention_dropout=0.1,
           )
           model = LlamaForCausalLM(config)
 
-          encoded = tokenizer(text, return_tensors="pt")["input_ids"][0]
-          chunk_len = 128
-          chunks = [
-              encoded[i:i + chunk_len]
-              for i in range(0, len(encoded) - chunk_len, chunk_len)
-          ][:400]
+          def make_batch(batch):
+              max_len = max(len(x[0]) for x in batch)
+              input_ids, labels, attention_mask = [], [], []
+              for ids, labs in batch:
+                  pad = max_len - len(ids)
+                  input_ids.append(ids + [tokenizer.pad_token_id] * pad)
+                  labels.append(labs + [-100] * pad)
+                  attention_mask.append([1] * len(ids) + [0] * pad)
+              return (
+                  torch.tensor(input_ids, dtype=torch.long),
+                  torch.tensor(labels, dtype=torch.long),
+                  torch.tensor(attention_mask, dtype=torch.long),
+              )
 
-          optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3)
+          optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.01)
+          batch_size = 16
+          steps = 1500
+          rng = random.Random(123)
           model.train()
 
-          for step in range(400):
-              batch = chunks[step % len(chunks)].unsqueeze(0)
-              out = model(input_ids=batch, labels=batch)
+          for step in range(steps):
+              batch = [encoded_examples[rng.randrange(len(encoded_examples))] for _ in range(batch_size)]
+              input_ids, labels, attention_mask = make_batch(batch)
+              out = model(
+                  input_ids=input_ids,
+                  attention_mask=attention_mask,
+                  labels=labels,
+              )
               out.loss.backward()
               optimizer.step()
               optimizer.zero_grad()
-              if step % 50 == 0:
+              if step % 100 == 0:
                   print(f"step {step}, loss {out.loss.item():.4f}")
 
           model.save_pretrained("neorook_hf", safe_serialization=False)
 
-          # Quick test inside Actions log
+          # Quick response checks
           model.eval()
-          prompt = "user: Hello\nassistant:"
-          ids = tokenizer(prompt, return_tensors="pt")["input_ids"]
-          gen = model.generate(ids, max_new_tokens=30, do_sample=False)
-          print("TEST OUTPUT:", tokenizer.decode(gen[0], skip_special_tokens=True))
+          for p in ["Hello", "How are you?", "What is a cat?", "Goodbye"]:
+              full = f"user: {p}\nassistant:"
+              ids = tokenizer(full, return_tensors="pt", add_special_tokens=False)["input_ids"]
+              gen = model.generate(
+                  ids,
+                  max_new_tokens=32,
+                  do_sample=True,
+                  temperature=0.7,
+                  top_p=0.9,
+                  repetition_penalty=1.15,
+                  eos_token_id=tokenizer.eos_token_id,
+                  pad_token_id=tokenizer.pad_token_id,
+              )
+              print("TEST:", p, "->", tokenizer.decode(gen[0], skip_special_tokens=True))
           EOF
           python train_neorook.py
 
