@@ -24,6 +24,7 @@ jobs:
       - name: Train NeoRook from random weights
         run: |
           cat << 'EOF' > train_neorook.py
+          import math
           import random
           import urllib.request
           import torch
@@ -31,7 +32,7 @@ jobs:
 
           torch.set_num_threads(4)
 
-          # Standard tokenizer dictionary only — NO pretrained model weights
+          # Tokenizer dictionary only — NO pretrained model weights
           tokenizer = AutoTokenizer.from_pretrained(
               "hf-internal-testing/llama-tokenizer",
               use_fast=False
@@ -39,128 +40,151 @@ jobs:
           tokenizer.pad_token = tokenizer.unk_token
           eos = tokenizer.eos_token
 
-          def fetch_text(url, max_bytes=1500000):
+          def fetch_text(url, max_bytes=1200000):
               req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
               with urllib.request.urlopen(req, timeout=30) as resp:
                   return resp.read(max_bytes).decode("utf-8", errors="ignore")
 
-          raw_examples = []
+          # Each training item is a list of (role, text) turns
+          conversations = []
 
-          # 1. Small identity anchor (keeps name NeoRook without becoming a canned list)
-          identity = [
-              ("Hello", "Hello! I am NeoRook, a local AI learning language from scratch."),
-              ("Hi", "Hi there! What would you like to talk about?"),
-              ("Who are you?", "I am NeoRook, a small language model running offline."),
-              ("What are you?", "I am a tiny AI trained from scratch on text and dialogue."),
-              ("Goodbye", "Goodbye! It was nice talking with you."),
+          # 1. Identity & basic chat (multi-turn capable)
+          conversations += [
+              [("user", "Hello"), ("assistant", "Hello! I am NeoRook, a small local AI.")],
+              [("user", "Hi"), ("assistant", "Hi there! What would you like to talk about?")],
+              [("user", "Who are you?"), ("assistant", "I am NeoRook, a language model trained from scratch.")],
+              [("user", "What are you?"), ("assistant", "I am a small offline AI assistant.")],
+              [("user", "Are you online?"), ("assistant", "No, I run completely offline on your device.")],
+              [("user", "Goodbye"), ("assistant", "Goodbye! It was nice talking with you.")],
+              [("user", "Thank you"), ("assistant", "You are welcome!")],
           ]
-          for q, a in identity * 4:
-              raw_examples.append((q, a, "chat"))
 
-          # 2. Simple English stories -> grammar, punctuation, vocabulary
+          # 2. Arithmetic comprehension (symbols + words + follow-ups)
+          for a in range(0, 13):
+              for b in range(0, 13):
+                  ans = a + b
+                  conversations += [
+                      [( "user", f"What is {a}+{b}?"), ("assistant", f"{a}+{b} = {ans}.")],
+                      [( "user", f"What is {a} + {b}?"), ("assistant", f"{a} + {b} = {ans}.")],
+                      [( "user", f"What is {a} plus {b}?"), ("assistant", f"{a} plus {b} equals {ans}.")],
+                  ]
+                  if a >= b:
+                      diff = a - b
+                      conversations += [
+                          [("user", f"What is {a}-{b}?"), ("assistant", f"{a}-{b} = {diff}.")],
+                          [("user", f"What is {a} minus {b}?"), ("assistant", f"{a} minus {b} equals {diff}.")],
+                      ]
+
+          # Multi-turn math follow-ups
+          for a in range(1, 10):
+              conversations += [
+                  [
+                      ("user", f"What is {a}+1?"),
+                      ("assistant", f"{a}+1 = {a+1}."),
+                      ("user", "Add 1 to that."),
+                      ("assistant", f"{a+1} plus 1 equals {a+2}."),
+                  ],
+              ]
+
+          # 3. World facts + pronoun/follow-up comprehension
+          facts = {
+              "cat": ("A cat is a small furry animal that likes to purr.", "It lives in a house with people."),
+              "dog": ("A dog is a friendly animal that likes to run and play.", "It likes to play outside."),
+              "fish": ("A fish is an animal that lives in water and swims with fins.", "It lives in water."),
+              "bird": ("A bird is an animal with feathers and wings.", "It flies in the sky."),
+              "sun": ("The sun is a bright star that gives light and warmth.", "It is very hot and bright."),
+              "moon": ("The moon is a natural satellite that orbits Earth at night.", "It shines at night."),
+              "tree": ("A tree is a tall plant with leaves and branches.", "It grows in soil."),
+              "water": ("Water is a clear liquid that living things need.", "It is wet and cool."),
+              "apple": ("An apple is a round fruit that can be red or green.", "It grows on a tree."),
+              "computer": ("A computer is a machine that runs programs.", "It uses electricity."),
+          }
+          for k, (desc, follow) in facts.items():
+              conversations += [
+                  [("user", f"What is a {k}?"), ("assistant", desc)],
+                  [("user", f"Tell me about a {k}."), ("assistant", desc)],
+                  [
+                      ("user", f"What is a {k}?"),
+                      ("assistant", desc),
+                      ("user", "Where does it live?" if k in ("cat", "dog", "fish", "bird") else "Tell me more."),
+                      ("assistant", follow),
+                  ],
+              ]
+
+          # 4. Natural multi-turn dialogues if downloadable
+          try:
+              dialog_raw = fetch_text(
+                  "https://huggingface.co/datasets/li2017dailydialog/daily_dialog/resolve/main/dialogues_text.txt",
+                  max_bytes=800000
+              )
+              dd_count = 0
+              for line in dialog_raw.splitlines()[:2500]:
+                  turns = [t.strip() for t in line.split("__eou__") if t.strip()]
+                  for i in range(0, len(turns) - 1, 2):
+                      u, a = turns[i], turns[i + 1]
+                      if 4 <= len(u) <= 90 and 4 <= len(a) <= 100 and "http" not in u + a:
+                          conversations.append([("user", u), ("assistant", a)])
+                          dd_count += 1
+              print("DailyDialog single turns loaded:", dd_count)
+          except Exception as e:
+              print("DailyDialog download skipped:", e)
+
+          # 5. Natural grammar & vocabulary from TinyStories using unique prefix prompts
+          # (avoids conflicting identical prompts -> different answers)
           try:
               story_raw = fetch_text(
                   "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-valid.txt",
-                  max_bytes=1800000
+                  max_bytes=1000000
               )
               stories = []
               for part in story_raw.replace("\n\n\n", "<|endoftext|>").split("<|endoftext|>"):
                   s = " ".join(part.split()).strip()
-                  if 60 <= len(s) <= 700:
+                  if 80 <= len(s) <= 600:
                       stories.append(s)
-              print("Stories loaded:", len(stories))
-              for s in stories[:450]:
-                  # Keep story chunks within context and end on sentence boundary
-                  chunk = s[:420]
-                  if "." in chunk[80:]:
-                      chunk = chunk[:chunk.rfind(".") + 1]
-                  raw_examples.append(("Tell me a short story.", chunk, "story"))
+              st_count = 0
+              for s in stories[:300]:
+                  sentences = [x.strip() for x in s.split(".") if len(x.strip()) > 15]
+                  if len(sentences) >= 2:
+                      prefix = sentences[0]
+                      continuation = ". ".join(sentences[1:3]) + "."
+                      conversations.append([
+                          ("user", f"Continue this story: {prefix}"),
+                          ("assistant", continuation),
+                      ])
+                      st_count += 1
+              print("TinyStories continuation pairs:", st_count)
           except Exception as e:
-              print("TinyStories download failed:", e)
+              print("TinyStories download skipped:", e)
 
-          # 3. Real everyday dialogue -> conversational grammar and vocabulary
-          try:
-              dialog_raw = fetch_text(
-                  "https://huggingface.co/datasets/li2017dailydialog/daily_dialog/resolve/main/dialogues_text.txt",
-                  max_bytes=1200000
-              )
-              dialog_pairs = []
-              for line in dialog_raw.splitlines():
-                  turns = [t.strip() for t in line.split("__eou__") if t.strip()]
-                  for i in range(len(turns) - 1):
-                      u, a = turns[i], turns[i + 1]
-                      if 4 <= len(u) <= 120 and 4 <= len(a) <= 140:
-                          dialog_pairs.append((u, a, "chat"))
-              random.seed(42)
-              random.shuffle(dialog_pairs)
-              dialog_pairs = dialog_pairs[:3500]
-              print("Dialogue pairs loaded:", len(dialog_pairs))
-              raw_examples.extend(dialog_pairs)
-          except Exception as e:
-              print("DailyDialog download failed:", e)
+          random.seed(42)
+          random.shuffle(conversations)
+          print("Total conversations:", len(conversations))
 
-          # 4. Compositional grammar generator -> rules + broad vocabulary
-          subjects = [
-              "The cat", "A dog", "The boy", "The girl", "My friend",
-              "The robot", "NeoRook", "The bird", "A small fish", "The teacher",
-              "The student", "A brave fox", "The old man", "The little bird",
-              "A young artist", "The clever mouse", "The happy child",
-          ]
-          predicates = [
-              "runs quickly across the garden",
-              "reads a good book by the window",
-              "plays in the green park",
-              "watches the bright stars at night",
-              "builds a small machine with care",
-              "speaks clearly to the class",
-              "walks slowly to school",
-              "eats a red apple for lunch",
-              "writes a short story in a notebook",
-              "sleeps quietly on the warm rug",
-              "listens to soft music in the room",
-              "draws a blue boat on white paper",
-              "helps a friend carry a heavy bag",
-              "looks at the rain from the door",
-              "plants a young tree near the river",
-          ]
-          adjectives = [
-              "friendly", "clever", "quiet", "happy", "bright",
-              "small", "brave", "kind", "curious", "gentle",
-          ]
-          grammar_count = 0
-          for subj in subjects:
-              low_subj = subj[0].lower() + subj[1:]
-              for pred in predicates:
-                  sentence = f"{subj} {pred}."
-                  raw_examples.append((f"What does {low_subj} do?", sentence, "chat"))
-                  grammar_count += 1
-              for adj in adjectives:
-                  sentence = f"{subj} is {adj}."
-                  raw_examples.append((f"What is {low_subj} like?", sentence, "chat"))
-                  grammar_count += 1
-          print("Grammar pairs generated:", grammar_count)
-
-          # Remove duplicate questions
-          seen_q = set()
-          pairs = []
-          for u, a, kind in raw_examples:
-              if u not in seen_q and len(u) > 1 and len(a) > 1:
-                  seen_q.add(u)
-                  pairs.append((u, a))
-          print("Total unique training pairs:", len(pairs))
-
-          # Mask user prompt tokens: loss only on assistant response + EOS
-          encoded_examples = []
-          max_seq_len = 128
-          for u, a in pairs:
-              prompt = f"user: {u}\nassistant:"
-              answer = f" {a}{eos}"
-              p_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
-              a_ids = tokenizer(answer, add_special_tokens=False)["input_ids"]
-              ids = (p_ids + a_ids)[:max_seq_len]
-              labels = ([-100] * len(p_ids) + a_ids)[:max_seq_len]
+          # Encode multi-turn sequences with assistant-only loss masking
+          encoded = []
+          max_seq_len = 256
+          for conv in conversations:
+              ids = []
+              labels = []
+              # Start sequence
+              for role, text in conv:
+                  prefix = f"{role}:"
+                  p_ids = tokenizer(prefix, add_special_tokens=False)["input_ids"]
+                  t_ids = tokenizer(" " + text, add_special_tokens=False)["input_ids"]
+                  if role == "assistant":
+                      end_ids = tokenizer(eos, add_special_tokens=False)["input_ids"]
+                      ids.extend(p_ids + t_ids + end_ids)
+                      labels.extend([-100] * len(p_ids) + t_ids + end_ids)
+                      ids.append(tokenizer("\n", add_special_tokens=False)["input_ids"][0])
+                      labels.append(-100)
+                  else:
+                      nl = tokenizer("\n", add_special_tokens=False)["input_ids"][0]
+                      ids.extend(p_ids + t_ids + [nl])
+                      labels.extend([-100] * (len(p_ids) + len(t_ids) + 1))
+              ids = ids[:max_seq_len]
+              labels = labels[:max_seq_len]
               if any(x != -100 for x in labels):
-                  encoded_examples.append((ids, labels))
+                  encoded.append((ids, labels))
 
           tokenizer.chat_template = (
               "{% for message in messages %}"
@@ -170,7 +194,7 @@ jobs:
               "assistant: {{ message['content'] }}{{ eos_token }}\n"
               "{% endif %}"
               "{% endfor %}"
-              "{% if add_generation_prompt %}assistant: {% endif %}"
+              "{% if add_generation_prompt %}assistant:{% endif %}"
           )
           tokenizer.save_pretrained("neorook_hf")
 
@@ -181,12 +205,12 @@ jobs:
               num_hidden_layers=4,
               num_attention_heads=6,
               num_key_value_heads=6,
-              max_position_embeddings=256,
+              max_position_embeddings=512,
               bos_token_id=tokenizer.bos_token_id,
               eos_token_id=tokenizer.eos_token_id,
               pad_token_id=tokenizer.pad_token_id,
               unk_token_id=tokenizer.unk_token_id,
-              attention_dropout=0.1,
+              attention_dropout=0.05,
           )
           model = LlamaForCausalLM(config)
 
@@ -205,13 +229,17 @@ jobs:
               )
 
           optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=0.01)
+          steps = 2200
           batch_size = 16
-          steps = 1800
           rng = random.Random(42)
           model.train()
 
           for step in range(steps):
-              batch = [encoded_examples[rng.randrange(len(encoded_examples))] for _ in range(batch_size)]
+              # Cosine LR decay
+              lr = 2e-3 * 0.5 * (1 + math.cos(math.pi * step / steps))
+              for pg in optimizer.param_groups:
+                  pg["lr"] = lr
+              batch = [encoded[rng.randrange(len(encoded))] for _ in range(batch_size)]
               input_ids, labels, attention_mask = make_batch(batch)
               out = model(
                   input_ids=input_ids,
@@ -223,30 +251,28 @@ jobs:
               optimizer.step()
               optimizer.zero_grad()
               if step % 200 == 0:
-                  print(f"step {step}, loss {out.loss.item():.4f}")
+                  print(f"step {step}, lr {lr:.5f}, loss {out.loss.item():.4f}")
 
           model.save_pretrained("neorook_hf", safe_serialization=False)
 
-          # Quick verification
+          # Verify multi-turn + arithmetic comprehension
           model.eval()
-          for p in [
-              "Hello",
-              "Who are you?",
-              "What does the cat do?",
-              "What is the boy like?",
-              "Tell me a short story.",
-              "Goodbye",
-          ]:
-              full = f"user: {p}\nassistant:"
-              ids = tokenizer(full, return_tensors="pt", add_special_tokens=False)["input_ids"]
+          tests = [
+              "user: Hello\nassistant:",
+              "user: What is 1+1?\nassistant:",
+              "user: What is a cat?\nassistant: A cat is a small furry animal that likes to purr.</s>\nuser: Where does it live?\nassistant:",
+              "user: What is 2+2?\nassistant: 2+2 = 4.</s>\nuser: Add 1 to that.\nassistant:",
+          ]
+          for t in tests:
+              ids = tokenizer(t, return_tensors="pt", add_special_tokens=False)["input_ids"]
               gen = model.generate(
                   ids,
-                  max_new_tokens=45,
+                  max_new_tokens=40,
                   do_sample=False,
                   eos_token_id=tokenizer.eos_token_id,
                   pad_token_id=tokenizer.pad_token_id,
               )
-              print("TEST:", p, "->", tokenizer.decode(gen[0], skip_special_tokens=False))
+              print("TEST:", repr(tokenizer.decode(gen[0], skip_special_tokens=False)))
           EOF
           python train_neorook.py
 
