@@ -19,20 +19,29 @@ jobs:
           pip install --upgrade pip
           pip install typing-extensions sympy networkx jinja2 fsspec filelock numpy
           pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install transformers sentencepiece protobuf gguf safetensors
+          pip install transformers sentencepiece==0.1.99 protobuf gguf safetensors
 
       - name: Train NeoRook from random weights
         run: |
           cat << 'EOF' > train_neorook.py
+          import shutil
           import torch
           from transformers import LlamaConfig, LlamaForCausalLM, LlamaTokenizer
           import sentencepiece as spm
 
-          text = (
-              "NeoRook is a local artificial intelligence built from scratch. "
-              "NeoRook starts with random weights and learns only from its own data. "
-              "NeoRook runs offline on a phone inside PocketPal. "
-          ) * 300
+          lines = [
+              "NeoRook is a local artificial intelligence built from scratch.",
+              "NeoRook starts with random weights and learns only from its own data.",
+              "NeoRook runs offline on a phone inside PocketPal.",
+              "Artificial intelligence can be trained locally without cloud services.",
+              "Small language models can run on mobile devices with limited memory.",
+              "The quick brown fox jumps over the lazy dog near the river.",
+              "Machine learning models process text tokens and predict the next word.",
+              "PocketPal loads GGUF model files stored directly on the device.",
+              "Data privacy matters when building personal offline assistants.",
+              "Training from zero requires a tokenizer, model weights, and optimization.",
+          ]
+          text = "\n".join(lines * 100)
 
           with open("corpus.txt", "w", encoding="utf-8") as f:
               f.write(text)
@@ -40,9 +49,11 @@ jobs:
           spm.SentencePieceTrainer.train(
               input="corpus.txt",
               model_prefix="neorook_sp",
-              vocab_size=256,
+              vocab_size=320,
               model_type="bpe",
               character_coverage=1.0,
+              byte_fallback=True,
+              hard_vocab_limit=False,
               pad_id=0,
               unk_id=1,
               bos_id=2,
@@ -50,11 +61,17 @@ jobs:
           )
 
           tokenizer = LlamaTokenizer(vocab_file="neorook_sp.model")
-          tokenizer.pad_token = tokenizer.unk_token
+          tokenizer.pad_token_id = 0
+          tokenizer.unk_token_id = 1
+          tokenizer.bos_token_id = 2
+          tokenizer.eos_token_id = 3
           tokenizer.save_pretrained("neorook_hf")
+          shutil.copy("neorook_sp.model", "neorook_hf/tokenizer.model")
+
+          actual_vocab = len(tokenizer)
 
           config = LlamaConfig(
-              vocab_size=256,
+              vocab_size=actual_vocab,
               hidden_size=64,
               intermediate_size=128,
               num_hidden_layers=2,
