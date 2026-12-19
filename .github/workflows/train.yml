@@ -9,7 +9,6 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -19,74 +18,76 @@ jobs:
           pip install --upgrade pip
           pip install typing-extensions sympy networkx jinja2 fsspec filelock numpy
           pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install transformers sentencepiece protobuf gguf safetensors
+          pip install transformers tokenizers protobuf gguf safetensors
 
       - name: Train NeoRook from random weights
         run: |
           cat << 'EOF' > train_neorook.py
-          import math
-          import random
-          import urllib.request
+          import math, random, copy, urllib.request
           import torch
-          from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
+          import torch.nn.functional as F
+          from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
+          from tokenizers import Tokenizer
+          from tokenizers.models import BPE
+          from tokenizers.trainers import BpeTrainer
+          from tokenizers.pre_tokenizers import ByteLevel
+          from tokenizers.decoders import ByteLevel as ByteLevelDecoder
 
           torch.set_num_threads(4)
 
-          # Tokenizer dictionary only — NO pretrained model weights
-          tokenizer = AutoTokenizer.from_pretrained(
-              "hf-internal-testing/llama-tokenizer",
-              use_fast=False
-          )
-          tokenizer.pad_token = tokenizer.unk_token
-          eos = tokenizer.eos_token
-
-          def fetch_text(url, max_bytes=1200000):
+          def fetch_text(url, max_bytes=1000000):
               req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  return resp.read(max_bytes).decode("utf-8", errors="ignore")
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return r.read(max_bytes).decode("utf-8", errors="ignore")
 
-          # Each training item is a list of (role, text) turns
           conversations = []
 
-          # 1. Identity & basic chat (multi-turn capable)
+          # --- Identity & varied greetings (multiple responses for same prompt) ---
           conversations += [
               [("user", "Hello"), ("assistant", "Hello! I am NeoRook, a small local AI.")],
-              [("user", "Hi"), ("assistant", "Hi there! What would you like to talk about?")],
-              [("user", "Who are you?"), ("assistant", "I am NeoRook, a language model trained from scratch.")],
-              [("user", "What are you?"), ("assistant", "I am a small offline AI assistant.")],
-              [("user", "Are you online?"), ("assistant", "No, I run completely offline on your device.")],
-              [("user", "Goodbye"), ("assistant", "Goodbye! It was nice talking with you.")],
+              [("user", "Hello"), ("assistant", "Hi! Good to see you.")],
+              [("user", "Hello"), ("assistant", "Hello again! What would you like to talk about?")],
+              [("user", "Hi"), ("assistant", "Hi there! How can I help?")],
+              [("user", "Hi"), ("assistant", "Hello! Nice to meet you.")],
+              [("user", "Who are you?"), ("assistant", "I am NeoRook, a tiny AI trained from scratch.")],
+              [("user", "What are you?"), ("assistant", "I am a small offline language model.")],
+              [("user", "How are you?"), ("assistant", "I am running well and ready to chat.")],
+              [("user", "Goodbye"), ("assistant", "Goodbye! Talk to you soon.")],
               [("user", "Thank you"), ("assistant", "You are welcome!")],
           ]
 
-          # 2. Arithmetic comprehension (symbols + words + follow-ups)
+          # --- Multi-turn identity (learns to read previous turns) ---
+          conversations += [
+              [("user","Hello"),("assistant","Hello! I am NeoRook."),
+               ("user","Who are you?"),("assistant","I am a small local AI.")],
+              [("user","Hi"),("assistant","Hi there!"),
+               ("user","What can you do?"),("assistant","I can chat and answer simple questions.")],
+          ]
+
+          # --- Arithmetic (many formats) ---
           for a in range(0, 13):
               for b in range(0, 13):
-                  ans = a + b
+                  s = a + b
                   conversations += [
-                      [( "user", f"What is {a}+{b}?"), ("assistant", f"{a}+{b} = {ans}.")],
-                      [( "user", f"What is {a} + {b}?"), ("assistant", f"{a} + {b} = {ans}.")],
-                      [( "user", f"What is {a} plus {b}?"), ("assistant", f"{a} plus {b} equals {ans}.")],
+                      [("user", f"What is {a}+{b}?"), ("assistant", f"{a}+{b} = {s}.")],
+                      [("user", f"What is {a} + {b}?"), ("assistant", f"{a} + {b} = {s}.")],
+                      [("user", f"What is {a} plus {b}?"), ("assistant", f"{a} plus {b} equals {s}.")],
                   ]
                   if a >= b:
-                      diff = a - b
+                      d = a - b
                       conversations += [
-                          [("user", f"What is {a}-{b}?"), ("assistant", f"{a}-{b} = {diff}.")],
-                          [("user", f"What is {a} minus {b}?"), ("assistant", f"{a} minus {b} equals {diff}.")],
+                          [("user", f"What is {a}-{b}?"), ("assistant", f"{a}-{b} = {d}.")],
+                          [("user", f"What is {a} minus {b}?"), ("assistant", f"{a} minus {b} equals {d}.")],
                       ]
 
-          # Multi-turn math follow-ups
+          # Multi-turn math follow-up
           for a in range(1, 10):
-              conversations += [
-                  [
-                      ("user", f"What is {a}+1?"),
-                      ("assistant", f"{a}+1 = {a+1}."),
-                      ("user", "Add 1 to that."),
-                      ("assistant", f"{a+1} plus 1 equals {a+2}."),
-                  ],
-              ]
+              conversations.append([
+                  ("user", f"What is {a}+1?"), ("assistant", f"{a}+1 = {a+1}."),
+                  ("user", "Add 1 to that."), ("assistant", f"{a+1}+1 = {a+2}."),
+              ])
 
-          # 3. World facts + pronoun/follow-up comprehension
+          # --- Facts + pronoun/follow-up comprehension ---
           facts = {
               "cat": ("A cat is a small furry animal that likes to purr.", "It lives in a house with people."),
               "dog": ("A dog is a friendly animal that likes to run and play.", "It likes to play outside."),
@@ -104,175 +105,226 @@ jobs:
                   [("user", f"What is a {k}?"), ("assistant", desc)],
                   [("user", f"Tell me about a {k}."), ("assistant", desc)],
                   [
-                      ("user", f"What is a {k}?"),
-                      ("assistant", desc),
-                      ("user", "Where does it live?" if k in ("cat", "dog", "fish", "bird") else "Tell me more."),
+                      ("user", f"What is a {k}?"), ("assistant", desc),
+                      ("user", "Where does it live?" if k in ("cat","dog","fish","bird") else "Tell me more."),
                       ("assistant", follow),
                   ],
               ]
 
-          # 4. Natural multi-turn dialogues if downloadable
+          # --- DailyDialog natural multi-turn conversations ---
           try:
-              dialog_raw = fetch_text(
+              raw = fetch_text(
                   "https://huggingface.co/datasets/li2017dailydialog/daily_dialog/resolve/main/dialogues_text.txt",
-                  max_bytes=800000
+                  max_bytes=1200000
               )
-              dd_count = 0
-              for line in dialog_raw.splitlines()[:2500]:
+              dd = 0
+              for line in raw.splitlines()[:3500]:
                   turns = [t.strip() for t in line.split("__eou__") if t.strip()]
-                  for i in range(0, len(turns) - 1, 2):
-                      u, a = turns[i], turns[i + 1]
-                      if 4 <= len(u) <= 90 and 4 <= len(a) <= 100 and "http" not in u + a:
-                          conversations.append([("user", u), ("assistant", a)])
-                          dd_count += 1
-              print("DailyDialog single turns loaded:", dd_count)
+                  for i in range(0, len(turns) - 1, 4):
+                      conv = []
+                      for j in range(i, min(i + 4, len(turns))):
+                          role = "user" if (j - i) % 2 == 0 else "assistant"
+                          conv.append((role, turns[j]))
+                      if len(conv) >= 2:
+                          conversations.append(conv)
+                          dd += 1
+              print("DailyDialog conversations:", dd)
           except Exception as e:
-              print("DailyDialog download skipped:", e)
+              print("DailyDialog skipped:", e)
 
-          # 5. Natural grammar & vocabulary from TinyStories using unique prefix prompts
-          # (avoids conflicting identical prompts -> different answers)
+          # --- TinyStories continuation (grammar & vocabulary) ---
           try:
               story_raw = fetch_text(
                   "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-valid.txt",
                   max_bytes=1000000
               )
-              stories = []
+              st = 0
               for part in story_raw.replace("\n\n\n", "<|endoftext|>").split("<|endoftext|>"):
                   s = " ".join(part.split()).strip()
                   if 80 <= len(s) <= 600:
-                      stories.append(s)
-              st_count = 0
-              for s in stories[:300]:
-                  sentences = [x.strip() for x in s.split(".") if len(x.strip()) > 15]
-                  if len(sentences) >= 2:
-                      prefix = sentences[0]
-                      continuation = ". ".join(sentences[1:3]) + "."
-                      conversations.append([
-                          ("user", f"Continue this story: {prefix}"),
-                          ("assistant", continuation),
-                      ])
-                      st_count += 1
-              print("TinyStories continuation pairs:", st_count)
+                      sents = [x.strip() for x in s.split(".") if len(x.strip()) > 15]
+                      if len(sents) >= 2:
+                          conversations.append([
+                              ("user", f"Continue this story: {sents[0]}"),
+                              ("assistant", ". ".join(sents[1:3]) + "."),
+                          ])
+                          st += 1
+                          if st >= 300:
+                              break
+              print("TinyStories conversations:", st)
           except Exception as e:
-              print("TinyStories download skipped:", e)
+              print("TinyStories skipped:", e)
 
           random.seed(42)
           random.shuffle(conversations)
           print("Total conversations:", len(conversations))
 
-          # Encode multi-turn sequences with assistant-only loss masking
+          # --- Build a small BPE tokenizer (vocab 4096) ---
+          all_text = []
+          for conv in conversations:
+              for _, t in conv:
+                  all_text.append(t)
+
+          tok = Tokenizer(BPE(unk_token="<unk>"))
+          tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+          tok.decoder = ByteLevelDecoder()
+          special = ["<unk>", "<pad>", "<|user|>", "<|assistant|>", "<|end|>"]
+          trainer = BpeTrainer(
+              vocab_size=4096,
+              special_tokens=special,
+              initial_alphabet=ByteLevel.alphabet(),
+          )
+          tok.train_from_iterator(all_text, trainer=trainer)
+
+          tokenizer = PreTrainedTokenizerFast(
+              tokenizer_object=tok,
+              unk_token="<unk>",
+              pad_token="<pad>",
+              eos_token="<|end|>",
+              bos_token="<|end|>",
+          )
+          tokenizer.chat_template = (
+              "{% for message in messages %}"
+              "{% if message['role'] == 'system' %}"
+              "{% elif message['role'] == 'user' %}"
+              "<|user|>{{ message['content'] }}<|end|>"
+              "{% elif message['role'] == 'assistant' %}"
+              "<|assistant|>{{ message['content'] }}<|end|>"
+              "{% endif %}"
+              "{% endfor %}"
+              "{% if add_generation_prompt %}<|assistant|>{% endif %}"
+          )
+          tokenizer.save_pretrained("neorook_hf")
+          print("Vocab size:", len(tokenizer))
+
+          # --- Encode conversations with assistant-only loss ---
+          def encode_conv(conv):
+              ids, labels = [], []
+              for role, text in conv:
+                  if role == "user":
+                      p = tokenizer("<|user|>", add_special_tokens=False)["input_ids"]
+                      t = tokenizer(text, add_special_tokens=False)["input_ids"]
+                      e = tokenizer("<|end|>", add_special_tokens=False)["input_ids"]
+                      ids += p + t + e
+                      labels += [-100] * (len(p) + len(t) + len(e))
+                  else:
+                      p = tokenizer("<|assistant|>", add_special_tokens=False)["input_ids"]
+                      t = tokenizer(text, add_special_tokens=False)["input_ids"]
+                      e = tokenizer("<|end|>", add_special_tokens=False)["input_ids"]
+                      ids += p + t + e
+                      labels += [-100] * len(p) + t + e
+              return ids, labels
+
           encoded = []
           max_seq_len = 256
           for conv in conversations:
-              ids = []
-              labels = []
-              # Start sequence
-              for role, text in conv:
-                  prefix = f"{role}:"
-                  p_ids = tokenizer(prefix, add_special_tokens=False)["input_ids"]
-                  t_ids = tokenizer(" " + text, add_special_tokens=False)["input_ids"]
-                  if role == "assistant":
-                      end_ids = tokenizer(eos, add_special_tokens=False)["input_ids"]
-                      ids.extend(p_ids + t_ids + end_ids)
-                      labels.extend([-100] * len(p_ids) + t_ids + end_ids)
-                      ids.append(tokenizer("\n", add_special_tokens=False)["input_ids"][0])
-                      labels.append(-100)
-                  else:
-                      nl = tokenizer("\n", add_special_tokens=False)["input_ids"][0]
-                      ids.extend(p_ids + t_ids + [nl])
-                      labels.extend([-100] * (len(p_ids) + len(t_ids) + 1))
-              ids = ids[:max_seq_len]
-              labels = labels[:max_seq_len]
-              if any(x != -100 for x in labels):
-                  encoded.append((ids, labels))
+              ids, labs = encode_conv(conv)
+              ids, labs = ids[:max_seq_len], labs[:max_seq_len]
+              if any(x != -100 for x in labs):
+                  encoded.append((ids, labs))
 
-          tokenizer.chat_template = (
-              "{% for message in messages %}"
-              "{% if message['role'] == 'user' %}"
-              "user: {{ message['content'] }}\n"
-              "{% elif message['role'] == 'assistant' %}"
-              "assistant: {{ message['content'] }}{{ eos_token }}\n"
-              "{% endif %}"
-              "{% endfor %}"
-              "{% if add_generation_prompt %}assistant:{% endif %}"
-          )
-          tokenizer.save_pretrained("neorook_hf")
+          random.shuffle(encoded)
+          split = int(len(encoded) * 0.9)
+          train_enc, val_enc = encoded[:split], encoded[split:]
+          print("Train / Val:", len(train_enc), len(val_enc))
 
+          # --- Model: d_head = 64, tied embeddings, tiny but functional ---
           config = LlamaConfig(
-              vocab_size=tokenizer.vocab_size,
-              hidden_size=192,
-              intermediate_size=384,
+              vocab_size=len(tokenizer),
+              hidden_size=256,
+              intermediate_size=512,
               num_hidden_layers=4,
-              num_attention_heads=6,
-              num_key_value_heads=6,
+              num_attention_heads=4,
+              num_key_value_heads=4,
               max_position_embeddings=512,
+              tie_word_embeddings=True,
               bos_token_id=tokenizer.bos_token_id,
               eos_token_id=tokenizer.eos_token_id,
               pad_token_id=tokenizer.pad_token_id,
               unk_token_id=tokenizer.unk_token_id,
-              attention_dropout=0.05,
+              attention_dropout=0.1,
           )
           model = LlamaForCausalLM(config)
+          model.tie_weights()
 
           def make_batch(batch):
-              max_len = max(len(x[0]) for x in batch)
-              input_ids, labels, attention_mask = [], [], []
+              ml = max(len(x[0]) for x in batch)
+              inp, lab, mask = [], [], []
               for ids, labs in batch:
-                  pad = max_len - len(ids)
-                  input_ids.append(ids + [tokenizer.pad_token_id] * pad)
-                  labels.append(labs + [-100] * pad)
-                  attention_mask.append([1] * len(ids) + [0] * pad)
+                  pad = ml - len(ids)
+                  inp.append(ids + [tokenizer.pad_token_id] * pad)
+                  lab.append(labs + [-100] * pad)
+                  mask.append([1] * len(ids) + [0] * pad)
               return (
-                  torch.tensor(input_ids, dtype=torch.long),
-                  torch.tensor(labels, dtype=torch.long),
-                  torch.tensor(attention_mask, dtype=torch.long),
+                  torch.tensor(inp, dtype=torch.long),
+                  torch.tensor(lab, dtype=torch.long),
+                  torch.tensor(mask, dtype=torch.long),
               )
 
-          optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=0.01)
-          steps = 2200
-          batch_size = 16
+          optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
+          steps = 3000
+          batch_size = 32
+          warmup = 200
           rng = random.Random(42)
+          best_val = float("inf")
+          best_state = None
+          patience = 0
           model.train()
 
           for step in range(steps):
-              # Cosine LR decay
-              lr = 2e-3 * 0.5 * (1 + math.cos(math.pi * step / steps))
+              # warmup + cosine decay
+              if step < warmup:
+                  lr = 1e-3 * step / warmup
+              else:
+                  lr = 1e-3 * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (steps - warmup)))
               for pg in optimizer.param_groups:
                   pg["lr"] = lr
-              batch = [encoded[rng.randrange(len(encoded))] for _ in range(batch_size)]
-              input_ids, labels, attention_mask = make_batch(batch)
-              out = model(
-                  input_ids=input_ids,
-                  attention_mask=attention_mask,
-                  labels=labels,
-              )
-              out.loss.backward()
+
+              batch = [train_enc[rng.randrange(len(train_enc))] for _ in range(batch_size)]
+              inp, lab, mask = make_batch(batch)
+              out = model(input_ids=inp, attention_mask=mask)
+              logits = out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1))
+              shift = lab[:, 1:].contiguous().view(-1)
+              loss = F.cross_entropy(logits, shift, ignore_index=-100, label_smoothing=0.05)
+              loss.backward()
               torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
               optimizer.step()
               optimizer.zero_grad()
-              if step % 200 == 0:
-                  print(f"step {step}, lr {lr:.5f}, loss {out.loss.item():.4f}")
 
+              if step % 300 == 0 and step > 0:
+                  model.eval()
+                  with torch.no_grad():
+                      vb = [val_enc[i] for i in range(min(32, len(val_enc)))]
+                      vi, vl, vm = make_batch(vb)
+                      vo = model(input_ids=vi, attention_mask=vm)
+                      vl2 = vo.logits[:, :-1, :].contiguous().view(-1, vo.logits.size(-1))
+                      vs = vl[:, 1:].contiguous().view(-1)
+                      vloss = F.cross_entropy(vl2, vs, ignore_index=-100).item()
+                  print(f"step {step} lr {lr:.5f} train {loss.item():.4f} val {vloss:.4f}")
+                  if vloss < best_val:
+                      best_val = vloss
+                      best_state = copy.deepcopy(model.state_dict())
+                      patience = 0
+                  else:
+                      patience += 1
+                      if patience >= 3:
+                          print("Early stop at step", step)
+                          break
+                  model.train()
+
+          if best_state is not None:
+              model.load_state_dict(best_state)
           model.save_pretrained("neorook_hf", safe_serialization=False)
 
-          # Verify multi-turn + arithmetic comprehension
+          # quick sanity check
           model.eval()
-          tests = [
-              "user: Hello\nassistant:",
-              "user: What is 1+1?\nassistant:",
-              "user: What is a cat?\nassistant: A cat is a small furry animal that likes to purr.</s>\nuser: Where does it live?\nassistant:",
-              "user: What is 2+2?\nassistant: 2+2 = 4.</s>\nuser: Add 1 to that.\nassistant:",
-          ]
-          for t in tests:
-              ids = tokenizer(t, return_tensors="pt", add_special_tokens=False)["input_ids"]
-              gen = model.generate(
-                  ids,
-                  max_new_tokens=40,
-                  do_sample=False,
-                  eos_token_id=tokenizer.eos_token_id,
-                  pad_token_id=tokenizer.pad_token_id,
-              )
-              print("TEST:", repr(tokenizer.decode(gen[0], skip_special_tokens=False)))
+          for prompt in ["Hello", "What is 2+2?", "What is a cat?"]:
+              full = f"<|user|>{prompt}<|end|><|assistant|>"
+              ids = tokenizer(full, return_tensors="pt", add_special_tokens=False)["input_ids"]
+              gen = model.generate(ids, max_new_tokens=40, do_sample=False,
+                                   eos_token_id=tokenizer.eos_token_id,
+                                   pad_token_id=tokenizer.pad_token_id)
+              print("TEST:", prompt, "->", tokenizer.decode(gen[0], skip_special_tokens=False))
           EOF
           python train_neorook.py
 
