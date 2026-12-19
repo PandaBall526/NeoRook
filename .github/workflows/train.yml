@@ -24,11 +24,7 @@ jobs:
       - name: Train NeoRook from random weights
         run: |
           cat << 'EOF' > train_neorook.py
-          import copy
-          import math
-          import random
-          import re
-          import urllib.request
+          import copy, math, random, re, urllib.request
           import torch
           import torch.nn.functional as F
           from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
@@ -43,12 +39,12 @@ jobs:
           tokenizer.pad_token_id = tokenizer.unk_token_id
           eos = tokenizer.eos_token
 
-          def fetch_text(url, max_bytes=600000):
+          def fetch_text(url, max_bytes=500000):
               req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
               with urllib.request.urlopen(req, timeout=30) as r:
                   return r.read(max_bytes).decode("utf-8", errors="ignore")
 
-          def one_sentence(text, max_words=16):
+          def one_sentence(text, max_words=14):
               text = " ".join(text.split()).strip()
               if not text:
                   return ""
@@ -59,10 +55,9 @@ jobs:
                   return ""
               return text
 
-          conversations = []
-
-          # Core identity & greetings
-          identity = [
+          # --- Bucket 1: Identity & Greetings ---
+          identity_convs = []
+          identity_pairs = [
               ("Hello", "Hello! I am NeoRook, a small local AI."),
               ("Hello!", "Hi there! Good to see you today."),
               ("Hi", "Hi! How can I help you today?"),
@@ -76,48 +71,27 @@ jobs:
               ("Do you use the internet?", "No, I work offline without internet access."),
               ("Thank you", "You are welcome! Happy to help."),
               ("Goodbye", "Goodbye! Talk to you again soon."),
+              ("Bye", "Bye! Have a nice day."),
           ]
-          for u, a in identity * 5:
-              conversations.append([("user", u), ("assistant", a)])
+          for u, a in identity_pairs:
+              identity_convs.append([("user", u), ("assistant", a)])
+          identity_convs += [
+              [
+                  ("user", "Hello"),
+                  ("assistant", "Hello! I am NeoRook, a small local AI."),
+                  ("user", "Who are you?"),
+                  ("assistant", "I am a tiny AI trained from scratch."),
+              ],
+              [
+                  ("user", "Hi"),
+                  ("assistant", "Hi! How can I help you today?"),
+                  ("user", "What can you do?"),
+                  ("assistant", "I can chat and answer simple questions."),
+              ],
+          ]
 
-          # Informal + formal arithmetic variations (oversampled)
-          for a in range(0, 13):
-              for b in range(0, 13):
-                  s = a + b
-                  prompts = [
-                      f"What is {a}+{b}?",
-                      f"What is {a} + {b}?",
-                      f"What is {a} plus {b}?",
-                      f"Whats {a}+{b}",
-                      f"Whats {a}+{b}?",
-                      f"What's {a}+{b}?",
-                      f"what is {a}+{b}",
-                      f"{a}+{b}",
-                  ]
-                  for p in prompts:
-                      conversations.append([("user", p), ("assistant", f"{a}+{b} = {s}.")])
-                  if a >= b:
-                      d = a - b
-                      for p in [
-                          f"What is {a}-{b}?",
-                          f"What is {a} minus {b}?",
-                          f"Whats {a}-{b}",
-                          f"{a}-{b}",
-                      ]:
-                          conversations.append([("user", p), ("assistant", f"{a}-{b} = {d}.")])
-
-          # Multi-turn math follow-ups
-          for a in range(1, 8):
-              for b in range(1, 8):
-                  s = a + b
-                  conversations.append([
-                      ("user", f"What is {a}+{b}?"),
-                      ("assistant", f"{a}+{b} = {s}."),
-                      ("user", "Add 1 to that."),
-                      ("assistant", f"{s}+1 = {s+1}."),
-                  ])
-
-          # Facts + pronoun follow-ups
+          # --- Bucket 2: Facts + pronoun follow-ups ---
+          fact_convs = []
           facts = {
               "cat": ("A cat is a small furry animal that likes to purr.", "It lives in a house with people."),
               "dog": ("A dog is a friendly animal that likes to run and play.", "It likes to play outside."),
@@ -131,7 +105,7 @@ jobs:
               "computer": ("A computer is a machine that runs programs.", "It uses electricity."),
           }
           for k, (desc, follow) in facts.items():
-              conversations += [
+              fact_convs += [
                   [("user", f"What is a {k}?"), ("assistant", desc)],
                   [("user", f"Tell me about a {k}."), ("assistant", desc)],
                   [
@@ -142,40 +116,53 @@ jobs:
                   ],
               ]
 
-          # Short DailyDialog pairs (filtered cleanly)
+          # --- Bucket 3: Balanced Math (smaller set so it doesn't overwhelm) ---
+          math_convs = []
+          for a in range(0, 10):
+              for b in range(0, 10):
+                  s = a + b
+                  math_convs.append([("user", f"What is {a}+{b}?"), ("assistant", f"{a}+{b} = {s}.")])
+                  math_convs.append([("user", f"Whats {a}+{b}"), ("assistant", f"{a}+{b} = {s}.")])
+                  if a >= b:
+                      d = a - b
+                      math_convs.append([("user", f"What is {a}-{b}?"), ("assistant", f"{a}-{b} = {d}.")])
+          for a in range(1, 7):
+              for b in range(1, 7):
+                  s = a + b
+                  math_convs.append([
+                      ("user", f"What is {a}+{b}?"),
+                      ("assistant", f"{a}+{b} = {s}."),
+                      ("user", "Add 1 to that."),
+                      ("assistant", f"{s}+1 = {s+1}."),
+                  ])
+
+          # --- Bucket 4: Everyday Dialogue ---
+          dialog_convs = []
           try:
               raw = fetch_text(
                   "https://huggingface.co/datasets/li2017dailydialog/daily_dialog/resolve/main/dialogues_text.txt",
                   max_bytes=400000
               )
-              dd = 0
-              for line in raw.splitlines()[:1000]:
+              for line in raw.splitlines()[:1500]:
                   turns = [t.strip() for t in line.split("__eou__") if t.strip()]
                   for i in range(0, len(turns) - 1, 2):
                       u = " ".join(turns[i].split())
                       a = one_sentence(turns[i + 1], max_words=12)
                       if a and 3 <= len(u.split()) <= 12:
-                          conversations.append([("user", u), ("assistant", a)])
-                          dd += 1
-              print("DailyDialog pairs:", dd)
+                          dialog_convs.append([("user", u), ("assistant", a)])
+              print("DailyDialog pairs:", len(dialog_convs))
           except Exception as e:
               print("DailyDialog skipped:", e)
 
-          # Deduplicate single-turn prompts, keeping the first (highest priority) answer
-          seen = set()
-          final_convs = []
-          for conv in conversations:
-              if len(conv) == 2:
-                  key = conv[0][1].strip().lower()
-                  if key in seen:
-                      continue
-                  seen.add(key)
-              final_convs.append(conv)
-          conversations = final_convs
+          if len(dialog_convs) < 50:
+              dialog_convs += [
+                  [("user", "What is the weather like?"), ("assistant", "I cannot see outside, but I hope it is nice.")],
+                  [("user", "Can you help me?"), ("assistant", "Of course! Tell me what you need.")],
+                  [("user", "Tell me something nice."), ("assistant", "Every day is a good day to learn something new.")],
+              ]
 
-          random.seed(42)
-          random.shuffle(conversations)
-          print("Total conversations:", len(conversations))
+          buckets = [identity_convs, fact_convs, math_convs, dialog_convs]
+          print("Bucket sizes:", [len(b) for b in buckets])
 
           tokenizer.chat_template = (
               "{% for message in messages %}"
@@ -204,18 +191,18 @@ jobs:
                       labels.extend([-100] * (len(p_ids) + len(t_ids) + 1))
               return ids, labels
 
-          encoded = []
           max_seq_len = 256
-          for conv in conversations:
-              ids, labs = encode_conv(conv)
-              ids, labs = ids[:max_seq_len], labs[:max_seq_len]
-              if any(x != -100 for x in labs):
-                  encoded.append((ids, labs))
+          encoded_buckets = []
+          for bucket in buckets:
+              enc = []
+              for conv in bucket:
+                  ids, labs = encode_conv(conv)
+                  ids, labs = ids[:max_seq_len], labs[:max_seq_len]
+                  if any(x != -100 for x in labs):
+                      enc.append((ids, labs))
+              encoded_buckets.append(enc)
 
-          random.shuffle(encoded)
-          split = int(len(encoded) * 0.9)
-          train_enc, val_enc = encoded[:split], encoded[split:]
-          print("Train / Val:", len(train_enc), len(val_enc))
+          print("Encoded bucket sizes:", [len(b) for b in encoded_buckets])
 
           # 5-layer model
           config = LlamaConfig(
@@ -249,25 +236,27 @@ jobs:
                   torch.tensor(mask, dtype=torch.long),
               )
 
-          optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=0.01)
+          optimizer = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=0.01)
           steps = 2200
           batch_size = 16
           warmup = 150
           rng = random.Random(42)
-          best_val = float("inf")
-          best_state = None
-          patience = 0
           model.train()
 
           for step in range(steps):
               if step < warmup:
-                  lr = 1.5e-3 * (step + 1) / warmup
+                  lr = 1.2e-3 * (step + 1) / warmup
               else:
-                  lr = 1.5e-3 * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (steps - warmup)))
+                  lr = 1.2e-3 * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (steps - warmup)))
               for pg in optimizer.param_groups:
                   pg["lr"] = lr
 
-              batch = [train_enc[rng.randrange(len(train_enc))] for _ in range(batch_size)]
+              # Balanced 4-bucket batch: 4 from identity, 4 from facts, 4 from math, 4 from dialog
+              batch = []
+              for b in encoded_buckets:
+                  for _ in range(4):
+                      batch.append(b[rng.randrange(len(b))])
+
               inp, lab, mask = make_batch(batch)
               out = model(input_ids=inp, attention_mask=mask)
               logits = out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1))
@@ -278,31 +267,12 @@ jobs:
               optimizer.step()
               optimizer.zero_grad()
 
-              if step % 250 == 0 and step > 0:
-                  model.eval()
-                  with torch.no_grad():
-                      vb = [val_enc[i] for i in range(min(16, len(val_enc)))]
-                      vi, vl, vm = make_batch(vb)
-                      vo = model(input_ids=vi, attention_mask=vm)
-                      vl2 = vo.logits[:, :-1, :].contiguous().view(-1, vo.logits.size(-1))
-                      vs = vl[:, 1:].contiguous().view(-1)
-                      vloss = F.cross_entropy(vl2, vs, ignore_index=-100).item()
-                  print(f"step {step} lr {lr:.5f} train {loss.item():.4f} val {vloss:.4f}")
-                  if vloss < best_val:
-                      best_val = vloss
-                      best_state = copy.deepcopy(model.state_dict())
-                      patience = 0
-                  else:
-                      patience += 1
-                      if patience >= 3:
-                          print("Early stop at step", step)
-                          break
-                  model.train()
+              if step % 200 == 0:
+                  print(f"step {step}, lr {lr:.5f}, loss {loss.item():.4f}")
 
-          if best_state is not None:
-              model.load_state_dict(best_state)
           model.save_pretrained("neorook_hf", safe_serialization=False)
 
+          # Sanity tests
           model.eval()
           for prompt in ["Hello", "Whats 1+1", "What is 2+3?", "What is a cat?"]:
               full = f"user: {prompt}\nassistant:"
