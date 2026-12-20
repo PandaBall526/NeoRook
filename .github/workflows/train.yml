@@ -1,17 +1,20 @@
-name: Train NeoRook-Aver Multi-Job
+name: NeonKnight Pilot (Single Scratch Model + QA Gate)
 
 on:
   push:
   workflow_dispatch:
 
 jobs:
-  train_core:
+  train_pilot:
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
       - name: Install tools
         run: |
           pip install --upgrade pip
@@ -19,399 +22,219 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
           pip install transformers sentencepiece protobuf gguf safetensors
 
-      - name: Train Core (Chat + Facts + Math + Dialogue)
+      - name: Train NeonKnight Pilot from Random Weights
         run: |
-          cat << 'EOF' > train_core.py
-          import math, random, re, urllib.request
+          cat << 'EOF' > train_pilot.py
+          import json
+          import math
+          import os
+          import random
+          import re
+          import shutil
+          import sys
+          import time
+          import urllib.parse
+          import urllib.request
           import torch
+          import torch.nn as nn
           import torch.nn.functional as F
-          from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
+          import sentencepiece as spm
+          from transformers import LlamaTokenizer, LlamaConfig, LlamaForCausalLM
 
           torch.set_num_threads(4)
           torch.manual_seed(42)
           random.seed(42)
 
-          tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer", use_fast=False)
-          tokenizer.pad_token = tokenizer.unk_token
-          tokenizer.pad_token_id = tokenizer.unk_token_id
-          eos = tokenizer.eos_token
-
-          def fetch_text(url, max_bytes=300000):
+          def fetch_text(url, max_bytes=200000):
               req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-              with urllib.request.urlopen(req, timeout=30) as r:
+              with urllib.request.urlopen(req, timeout=20) as r:
                   return r.read(max_bytes).decode("utf-8", errors="ignore")
 
           def one_sentence(text, max_words=14):
               text = " ".join(text.split()).strip()
-              if not text: return ""
+              if not text:
+                  return ""
               m = re.match(r"([^.!?]+[.!?])", text)
-              if m: text = m.group(1).strip()
+              if m:
+                  text = m.group(1).strip()
               return text if len(text.split()) <= max_words else ""
 
+          # ---------------------------------------------------------
+          # 1. Build clean, non-conflicting training conversations
+          # ---------------------------------------------------------
+          conversations = []
+
+          # Identity & greetings (one exact prompt -> one short reply)
           identity = [
-              [("user", "Hello"), ("assistant", "Hello! I am NeoRook, a small local AI.")],
-              [("user", "Hello!"), ("assistant", "Hi there! Good to see you today.")],
-              [("user", "Hi"), ("assistant", "Hi! How can I help you today?")],
-              [("user", "Hey"), ("assistant", "Hey! Good to meet you.")],
-              [("user", "How are you?"), ("assistant", "I am running well, thank you for asking.")],
-              [("user", "Who are you?"), ("assistant", "I am NeoRook, a tiny AI trained from scratch.")],
-              [("user", "What is your name?"), ("assistant", "My name is NeoRook.")],
-              [("user", "Whats your name"), ("assistant", "My name is NeoRook.")],
-              [("user", "What are you?"), ("assistant", "I am a small offline language model.")],
-              [("user", "What can you do?"), ("assistant", "I can chat, solve simple math, read simple pages, and answer short facts.")],
-              [("user", "Are you smart?"), ("assistant", "I am a small local AI, so I know simple things.")],
-              [("user", "Are you online?"), ("assistant", "No, I run completely offline on your phone.")],
-              [("user", "Thank you"), ("assistant", "You are welcome! Happy to help.")],
-              [("user", "Goodbye"), ("assistant", "Goodbye! Talk to you again soon.")],
-              [("user", "Yay!"), ("assistant", "Thank you! I am glad to help.")],
-              [("user", "Ok"), ("assistant", "Got it. What would you like to do next?")],
-              [("user", "Cool"), ("assistant", "Nice! Let me know what else you need.")],
+              ("Hello", "Hello! I am NeonKnight, a small local AI."),
+              ("Hello!", "Hi there! Good to see you today."),
+              ("Hi", "Hi! How can I help you today?"),
+              ("Hey", "Hey! Good to meet you."),
+              ("Good morning", "Good morning! I hope you have a great day."),
+              ("How are you?", "I am running well, thank you for asking."),
+              ("Who are you?", "I am NeonKnight, a tiny AI trained from scratch."),
+              ("What is your name?", "My name is NeonKnight."),
+              ("Whats your name", "My name is NeonKnight."),
+              ("What are you?", "I am a small offline language model."),
+              ("What can you do?", "I can chat, solve simple math, and answer short facts."),
+              ("Are you online?", "No, I run completely offline on your phone."),
+              ("Do you use the internet?", "No, I work offline without internet access."),
+              ("Thank you", "You are welcome! Happy to help."),
+              ("Goodbye", "Goodbye! Talk to you again soon."),
+              ("Bye", "Bye! Have a nice day."),
+              ("Ok", "Got it. What would you like to do next?"),
+              ("Cool", "Nice! Let me know what else you need."),
+              ("Yay!", "Thank you! I am glad to help."),
+          ]
+          for u, a in identity:
+              conversations.append([("user", u), ("assistant", a)])
+
+          # Multi-turn identity
+          conversations += [
               [
                   ("user", "Hello"),
-                  ("assistant", "Hello! I am NeoRook, a small local AI."),
+                  ("assistant", "Hello! I am NeonKnight, a small local AI."),
                   ("user", "Who are you?"),
-                  ("assistant", "I am a tiny AI trained from scratch."),
+                  ("assistant", "I am NeonKnight, a tiny AI trained from scratch."),
+              ],
+              [
+                  ("user", "Hi"),
+                  ("assistant", "Hi! How can I help you today?"),
+                  ("user", "What can you do?"),
+                  ("assistant", "I can chat, solve simple math, and answer short facts."),
               ],
           ]
 
-          facts = {
-              "cat": ("A cat is a small furry animal that likes to purr.", "Cats live in a house with people.", "Where do cats live?"),
-              "dog": ("A dog is a friendly animal that likes to run and play.", "Dogs live with people and like to play outside.", "Where do dogs live?"),
-              "fish": ("A fish is an animal that lives in water and swims with fins.", "Fish live in water.", "Where do fish live?"),
-              "bird": ("A bird is an animal with feathers and wings.", "Birds live in trees and fly in the sky.", "Where do birds live?"),
-              "sun": ("The sun is a bright star that gives light and warmth.", "The sun is very hot and bright.", ""),
-              "moon": ("The moon is a natural satellite that orbits Earth at night.", "The moon shines at night.", ""),
-              "tree": ("A tree is a tall plant with leaves and branches.", "Trees grow in soil.", ""),
-              "water": ("Water is a clear liquid that living things need.", "Water is wet and cool.", ""),
-              "apple": ("An apple is a round fruit that can be red or green.", "Apples grow on a tree.", ""),
-              "computer": ("A computer is a machine that runs programs.", "Computers use electricity.", ""),
-          }
-          fact_convs = []
-          for k, (desc, follow, plural_q) in facts.items():
-              fact_convs += [
-                  [("user", f"What is a {k}?"), ("assistant", desc)],
-                  [("user", f"Tell me about a {k}."), ("assistant", desc)],
-              ]
-              if plural_q:
-                  fact_convs.append([("user", plural_q), ("assistant", follow)])
-              fact_convs.append([
-                  ("user", f"What is a {k}?"),
-                  ("assistant", desc),
-                  ("user", "Tell me more." if not plural_q else "Where does it live?"),
-                  ("assistant", follow),
-              ])
-
-          math_convs = []
+          # Math (formal + informal spellings)
           for a in range(0, 10):
               for b in range(0, 10):
                   s = a + b
-                  math_convs += [
-                      [("user", f"What is {a}+{b}?"), ("assistant", f"{a}+{b} = {s}.")],
-                      [("user", f"Whats {a}+{b}"), ("assistant", f"{a}+{b} = {s}.")],
-                  ]
+                  for p in [
+                      f"What is {a}+{b}?",
+                      f"Whats {a}+{b}",
+                      f"Whats {a}+{b}?",
+                      f"What's {a}+{b}?",
+                      f"What is {a} plus {b}?",
+                  ]:
+                      conversations.append([("user", p), ("assistant", f"{a}+{b} = {s}.")])
                   if a >= b:
                       d = a - b
-                      math_convs.append([("user", f"What is {a}-{b}?"), ("assistant", f"{a}-{b} = {d}.")])
+                      for p in [
+                          f"What is {a}-{b}?",
+                          f"Whats {a}-{b}",
+                          f"What is {a} minus {b}?",
+                      ]:
+                          conversations.append([("user", p), ("assistant", f"{a}-{b} = {d}.")])
+
+          # Multi-turn math follow-ups
           for a in range(1, 7):
               for b in range(1, 7):
                   s = a + b
-                  math_convs.append([
+                  conversations.append([
                       ("user", f"What is {a}+{b}?"),
                       ("assistant", f"{a}+{b} = {s}."),
                       ("user", "Add 1 to that."),
                       ("assistant", f"{s}+1 = {s+1}."),
                   ])
 
-          dialog_convs = []
+          # Facts + plural questions + follow-ups
+          facts = {
+              "cat": (
+                  "A cat is a small furry animal that likes to purr.",
+                  "Cats live in a house with people.",
+                  "Where do cats live?",
+              ),
+              "dog": (
+                  "A dog is a friendly animal that likes to run and play.",
+                  "Dogs live with people and like to play outside.",
+                  "Where do dogs live?",
+              ),
+              "fish": (
+                  "A fish is an animal that lives in water and swims with fins.",
+                  "Fish live in water.",
+                  "Where do fish live?",
+              ),
+              "bird": (
+                  "A bird is an animal with feathers and wings.",
+                  "Birds live in trees and fly in the sky.",
+                  "Where do birds live?",
+              ),
+              "sun": (
+                  "The sun is a bright star that gives light and warmth.",
+                  "The sun is very hot and bright.",
+                  "",
+              ),
+              "moon": (
+                  "The moon is a natural satellite that orbits Earth at night.",
+                  "The moon shines at night.",
+                  "",
+              ),
+              "tree": (
+                  "A tree is a tall plant with leaves and branches.",
+                  "Trees grow in soil.",
+                  "",
+              ),
+              "water": (
+                  "Water is a clear liquid that living things need.",
+                  "Water is wet and cool.",
+                  "",
+              ),
+              "apple": (
+                  "An apple is a round fruit that can be red or green.",
+                  "Apples grow on a tree.",
+                  "",
+              ),
+              "computer": (
+                  "A computer is a machine that runs programs.",
+                  "Computers use electricity.",
+                  "",
+              ),
+          }
+          for k, (desc, follow, plural_q) in facts.items():
+              conversations.append([("user", f"What is a {k}?"), ("assistant", desc)])
+              conversations.append([("user", f"Tell me about a {k}."), ("assistant", desc)])
+              if plural_q:
+                  conversations.append([("user", plural_q), ("assistant", follow)])
+              conversations.append([
+                  ("user", f"What is a {k}?"),
+                  ("assistant", desc),
+                  ("user", "Where does it live?" if plural_q else "Tell me more."),
+                  ("assistant", follow),
+              ])
+
+          # Short DailyDialog pairs
           try:
-              raw = fetch_text("https://huggingface.co/datasets/li2017dailydialog/daily_dialog/resolve/main/dialogues_text.txt", 300000)
-              for line in raw.splitlines()[:1000]:
+              raw_dd = fetch_text(
+                  "https://huggingface.co/datasets/li2017dailydialog/daily_dialog/resolve/main/dialogues_text.txt",
+                  200000,
+              )
+              dd_added = 0
+              for line in raw_dd.splitlines()[:600]:
                   turns = [t.strip() for t in line.split("__eou__") if t.strip()]
                   for i in range(0, len(turns) - 1, 2):
                       u = " ".join(turns[i].split())
                       a = one_sentence(turns[i + 1], max_words=12)
                       if a and 3 <= len(u.split()) <= 12:
-                          dialog_convs.append([("user", u), ("assistant", a)])
+                          conversations.append([("user", u), ("assistant", a)])
+                          dd_added += 1
+              print("DailyDialog pairs:", dd_added)
           except Exception as e:
               print("DailyDialog skipped:", e)
-          if len(dialog_convs) < 20:
-              dialog_convs += [
-                  [("user", "Can you help me?"), ("assistant", "Of course! Tell me what you need.")],
-                  [("user", "Tell me something nice."), ("assistant", "Every day is a good day to learn something new.")],
-              ]
 
-          buckets = [identity, fact_convs, math_convs, dialog_convs]
-          tokenizer.chat_template = (
-              "{% for message in messages %}"
-              "{% if message['role'] == 'user' %}user: {{ message['content'] }}\n"
-              "{% elif message['role'] == 'assistant' %}assistant: {{ message['content'] }}{{ eos_token }}\n"
-              "{% endif %}{% endfor %}"
-              "{% if add_generation_prompt %}assistant:{% endif %}"
-          )
-          tokenizer.save_pretrained("neorook_hf")
-
-          def encode_conv(conv):
-              ids, labels = [], []
-              for role, text in conv:
-                  p_ids = tokenizer(f"{role}:", add_special_tokens=False)["input_ids"]
-                  t_ids = tokenizer(" " + text, add_special_tokens=False)["input_ids"]
-                  nl = tokenizer("\n", add_special_tokens=False)["input_ids"][0]
-                  if role == "assistant":
-                      e_ids = tokenizer(eos, add_special_tokens=False)["input_ids"]
-                      ids.extend(p_ids + t_ids + e_ids + [nl])
-                      labels.extend([-100] * len(p_ids) + t_ids + e_ids + [-100])
-                  else:
-                      ids.extend(p_ids + t_ids + [nl])
-                      labels.extend([-100] * (len(p_ids) + len(t_ids) + 1))
-              return ids, labels
-
-          encoded_buckets = []
-          for b in buckets:
-              enc = []
-              for conv in b:
-                  ids, labs = encode_conv(conv)
-                  ids, labs = ids[:256], labs[:256]
-                  if any(x != -100 for x in labs):
-                      enc.append((ids, labs))
-              encoded_buckets.append(enc)
-
-          config = LlamaConfig(
-              vocab_size=tokenizer.vocab_size, hidden_size=256, intermediate_size=512,
-              num_hidden_layers=5, num_attention_heads=4, num_key_value_heads=4,
-              max_position_embeddings=512, tie_word_embeddings=False,
-              bos_token_id=tokenizer.bos_token_id, eos_token_id=tokenizer.eos_token_id,
-              pad_token_id=tokenizer.pad_token_id, unk_token_id=tokenizer.unk_token_id,
-              attention_dropout=0.08,
-          )
-          model = LlamaForCausalLM(config)
-
-          def make_batch(batch):
-              ml = max(len(x[0]) for x in batch)
-              inp, lab, mask = [], [], []
-              for ids, labs in batch:
-                  pad = ml - len(ids)
-                  inp.append(ids + [tokenizer.pad_token_id] * pad)
-                  lab.append(labs + [-100] * pad)
-                  mask.append([1] * len(ids) + [0] * pad)
-              return torch.tensor(inp), torch.tensor(lab), torch.tensor(mask)
-
-          optimizer = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=0.01)
-          rng = random.Random(42)
-          model.train()
-          for step in range(1500):
-              lr = 1.2e-3 * (step + 1) / 120 if step < 120 else 1.2e-3 * 0.5 * (1 + math.cos(math.pi * (step - 120) / 1380))
-              for pg in optimizer.param_groups: pg["lr"] = lr
-              batch = [b[rng.randrange(len(b))] for b in encoded_buckets for _ in range(4)]
-              inp, lab, mask = make_batch(batch)
-              out = model(input_ids=inp, attention_mask=mask)
-              loss = F.cross_entropy(out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1)), lab[:, 1:].contiguous().view(-1), ignore_index=-100, label_smoothing=0.02)
-              loss.backward()
-              torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-              optimizer.step(); optimizer.zero_grad()
-              if step % 300 == 0: print(f"[CORE] step {step}, loss {loss.item():.4f}")
-
-          torch.save(model.state_dict(), "core_state.pt")
-          EOF
-          python train_core.py
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: core-ckpt
-          path: core_state.pt
-
-  train_books:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install tools
-        run: |
-          pip install --upgrade pip
-          pip install typing-extensions sympy networkx jinja2 fsspec filelock numpy
-          pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install transformers sentencepiece protobuf gguf safetensors
-
-      - name: Train Books (Project Gutenberg Pages)
-        run: |
-          cat << 'EOF' > train_books.py
-          import math, random, re, urllib.request
-          import torch
-          import torch.nn.functional as F
-          from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
-
-          torch.set_num_threads(4)
-          torch.manual_seed(42)
-          random.seed(42)
-
-          tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer", use_fast=False)
-          tokenizer.pad_token = tokenizer.unk_token
-          tokenizer.pad_token_id = tokenizer.unk_token_id
-          eos = tokenizer.eos_token
-
-          def fetch_text(url, max_bytes=300000):
-              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  return r.read(max_bytes).decode("utf-8", errors="ignore")
-
-          book_urls = [
-              "https://www.gutenberg.org/cache/epub/11/pg11.txt",
-              "https://www.gutenberg.org/cache/epub/84/pg84.txt",
-              "https://www.gutenberg.org/cache/epub/1342/pg1342.txt",
-              "https://www.gutenberg.org/cache/epub/1661/pg1661.txt",
-          ]
-
-          book_convs = []
-          for url in book_urls:
-              try:
-                  raw = fetch_text(url, 350000)
-                  pages = [p.strip() for p in raw.split("\n\n") if 100 <= len(p.strip()) <= 800]
-                  added = 0
-                  for p in pages:
-                      sents = [x.strip() for x in p.split(".") if len(x.strip()) > 15]
-                      if len(sents) >= 2:
-                          prompt = f"Book page: {sents[0][:160]}"
-                          reply = sents[1][:120] + "."
-                          book_convs.append([("user", prompt), ("assistant", reply)])
-                          added += 1
-                          if added >= 120: break
-                  print(f"Loaded {added} pages from {url}")
-              except Exception as e:
-                  print("Book skip:", url, e)
-
-          if len(book_convs) < 20:
-              book_convs = [
-                  [("user", "Book page: Alice was beginning to get very tired."), ("assistant", "She sat by the river with her sister.")],
-                  [("user", "Book page: The dog ran across the green field."), ("assistant", "It chased a bright red ball.")],
-              ]
-
-          tokenizer.chat_template = (
-              "{% for message in messages %}"
-              "{% if message['role'] == 'user' %}user: {{ message['content'] }}\n"
-              "{% elif message['role'] == 'assistant' %}assistant: {{ message['content'] }}{{ eos_token }}\n"
-              "{% endif %}{% endfor %}"
-              "{% if add_generation_prompt %}assistant:{% endif %}"
-          )
-
-          def encode_conv(conv):
-              ids, labels = [], []
-              for role, text in conv:
-                  p_ids = tokenizer(f"{role}:", add_special_tokens=False)["input_ids"]
-                  t_ids = tokenizer(" " + text, add_special_tokens=False)["input_ids"]
-                  nl = tokenizer("\n", add_special_tokens=False)["input_ids"][0]
-                  if role == "assistant":
-                      e_ids = tokenizer(eos, add_special_tokens=False)["input_ids"]
-                      ids.extend(p_ids + t_ids + e_ids + [nl])
-                      labels.extend([-100] * len(p_ids) + t_ids + e_ids + [-100])
-                  else:
-                      ids.extend(p_ids + t_ids + [nl])
-                      labels.extend([-100] * (len(p_ids) + len(t_ids) + 1))
-              return ids, labels
-
-          encoded = []
-          for conv in book_convs:
-              ids, labs = encode_conv(conv)
-              ids, labs = ids[:256], labs[:256]
-              if any(x != -100 for x in labs):
-                  encoded.append((ids, labs))
-          print("Encoded book pages:", len(encoded))
-
-          config = LlamaConfig(
-              vocab_size=tokenizer.vocab_size, hidden_size=256, intermediate_size=512,
-              num_hidden_layers=5, num_attention_heads=4, num_key_value_heads=4,
-              max_position_embeddings=512, tie_word_embeddings=False,
-              bos_token_id=tokenizer.bos_token_id, eos_token_id=tokenizer.eos_token_id,
-              pad_token_id=tokenizer.pad_token_id, unk_token_id=tokenizer.unk_token_id,
-              attention_dropout=0.08,
-          )
-          model = LlamaForCausalLM(config)
-
-          def make_batch(batch):
-              ml = max(len(x[0]) for x in batch)
-              inp, lab, mask = [], [], []
-              for ids, labs in batch:
-                  pad = ml - len(ids)
-                  inp.append(ids + [tokenizer.pad_token_id] * pad)
-                  lab.append(labs + [-100] * pad)
-                  mask.append([1] * len(ids) + [0] * pad)
-              return torch.tensor(inp), torch.tensor(lab), torch.tensor(mask)
-
-          optimizer = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=0.01)
-          rng = random.Random(42)
-          model.train()
-          for step in range(1200):
-              lr = 1.2e-3 * (step + 1) / 100 if step < 100 else 1.2e-3 * 0.5 * (1 + math.cos(math.pi * (step - 100) / 1100))
-              for pg in optimizer.param_groups: pg["lr"] = lr
-              batch = [encoded[rng.randrange(len(encoded))] for _ in range(16)]
-              inp, lab, mask = make_batch(batch)
-              out = model(input_ids=inp, attention_mask=mask)
-              loss = F.cross_entropy(out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1)), lab[:, 1:].contiguous().view(-1), ignore_index=-100, label_smoothing=0.02)
-              loss.backward()
-              torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-              optimizer.step(); optimizer.zero_grad()
-              if step % 300 == 0: print(f"[BOOKS] step {step}, loss {loss.item():.4f}")
-
-          torch.save(model.state_dict(), "books_state.pt")
-          EOF
-          python train_books.py
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: books-ckpt
-          path: books_state.pt
-
-  train_dict:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install tools
-        run: |
-          pip install --upgrade pip
-          pip install typing-extensions sympy networkx jinja2 fsspec filelock numpy
-          pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install transformers sentencepiece protobuf gguf safetensors
-
-      - name: Train Dictionary (Free Dictionary API)
-        run: |
-          cat << 'EOF' > train_dict.py
-          import math, random, urllib.request, json, time
-          import torch
-          import torch.nn.functional as F
-          from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
-
-          torch.set_num_threads(4)
-          torch.manual_seed(42)
-          random.seed(42)
-
-          tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer", use_fast=False)
-          tokenizer.pad_token = tokenizer.unk_token
-          tokenizer.pad_token_id = tokenizer.unk_token_id
-          eos = tokenizer.eos_token
-
+          # Dictionary API definitions (40 common words)
           words = [
               "cat", "dog", "bird", "fish", "sun", "moon", "star", "sky", "water", "fire",
               "tree", "flower", "apple", "book", "page", "word", "dictionary", "language",
               "computer", "robot", "phone", "car", "house", "school", "friend", "family",
               "music", "story", "night", "day", "rain", "wind", "cloud", "mountain",
-              "river", "ocean", "city", "road", "bridge", "door", "window", "light", "dark",
-              "color", "red", "blue", "green", "yellow", "black", "white", "big", "small",
-              "fast", "slow", "happy", "sad", "smart", "kind", "brave", "quiet", "loud",
-              "run", "walk", "jump", "read", "write", "learn", "teach", "think", "speak",
-              "listen", "help", "play", "sleep", "eat", "drink", "draw", "paint", "build",
-              "fix", "open", "close", "start", "finish", "time", "space", "earth", "world",
-              "idea", "dream", "hope", "peace", "love", "truth", "strong", "weak"
+              "river", "ocean", "city", "road", "light", "dark",
           ]
-
-          dict_convs = []
+          dict_added = 0
           for w in words:
               try:
                   url = f"https://api.dictionaryapi.dev/api/v2/entries/en/{w}"
-                  req = urllib.request.Request(url, headers={"User-Agent": "NeoRookTrainer/1.0"})
-                  with urllib.request.urlopen(req, timeout=10) as resp:
+                  req = urllib.request.Request(url, headers={"User-Agent": "NeonKnightTrainer/1.0"})
+                  with urllib.request.urlopen(req, timeout=8) as resp:
                       data = json.loads(resp.read().decode("utf-8"))
                   definition = None
                   for entry in data:
@@ -420,262 +243,67 @@ jobs:
                               if defn.get("definition"):
                                   definition = defn["definition"]
                                   break
-                          if definition: break
-                      if definition: break
+                          if definition:
+                              break
+                      if definition:
+                          break
                   if definition:
                       ans = f"The word {w} means {definition}."
-                      dict_convs += [
-                          [("user", f"What does {w} mean?"), ("assistant", ans)],
-                          [("user", f"Define {w}."), ("assistant", ans)],
-                          [("user", f"What is {w}?"), ("assistant", ans)],
-                      ]
+                      conversations.append([("user", f"Define {w}."), ("assistant", ans)])
+                      conversations.append([("user", f"What does {w} mean?"), ("assistant", ans)])
+                      dict_added += 1
               except Exception as e:
-                  print(f"Dict fetch failed for {w}: {e}")
-              time.sleep(0.05)
+                  print("Dict skip:", w, e)
+              time.sleep(0.03)
+          print("Dictionary pairs:", dict_added)
 
-          print("Dictionary pairs:", len(dict_convs))
-          if len(dict_convs) < 10:
-              dict_convs = [
-                  [("user", "What does cat mean?"), ("assistant", "The word cat means a small furry animal that likes to purr.")],
-                  [("user", "Define dog."), ("assistant", "The word dog means a friendly animal that likes to run and play.")],
-              ]
+          # Deduplicate single-turn user prompts (keep first/highest priority)
+          seen = set()
+          deduped = []
+          for conv in conversations:
+              if len(conv) == 2:
+                  key = conv[0][1].strip().lower()
+                  if key in seen:
+                      continue
+                  seen.add(key)
+              deduped.append(conv)
+          conversations = deduped
 
-          tokenizer.chat_template = (
-              "{% for message in messages %}"
-              "{% if message['role'] == 'user' %}user: {{ message['content'] }}\n"
-              "{% elif message['role'] == 'assistant' %}assistant: {{ message['content'] }}{{ eos_token }}\n"
-              "{% endif %}{% endfor %}"
-              "{% if add_generation_prompt %}assistant:{% endif %}"
+          # ---------------------------------------------------------
+          # 2. Train 2048-vocab SentencePiece tokenizer (unigram)
+          # ---------------------------------------------------------
+          corpus_lines = []
+          for conv in conversations:
+              for _, text in conv:
+                  corpus_lines.append(text)
+          with open("tok_corpus.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(corpus_lines))
+
+          spm.SentencePieceTrainer.train(
+              input="tok_corpus.txt",
+              model_prefix="spm",
+              vocab_size=2048,
+              model_type="unigram",
+              character_coverage=1.0,
+              byte_fallback=True,
+              hard_vocab_limit=False,
+              pad_id=0,
+              unk_id=1,
+              bos_id=2,
+              eos_id=3,
           )
 
-          def encode_conv(conv):
-              ids, labels = [], []
-              for role, text in conv:
-                  p_ids = tokenizer(f"{role}:", add_special_tokens=False)["input_ids"]
-                  t_ids = tokenizer(" " + text, add_special_tokens=False)["input_ids"]
-                  nl = tokenizer("\n", add_special_tokens=False)["input_ids"][0]
-                  if role == "assistant":
-                      e_ids = tokenizer(eos, add_special_tokens=False)["input_ids"]
-                      ids.extend(p_ids + t_ids + e_ids + [nl])
-                      labels.extend([-100] * len(p_ids) + t_ids + e_ids + [-100])
-                  else:
-                      ids.extend(p_ids + t_ids + [nl])
-                      labels.extend([-100] * (len(p_ids) + len(t_ids) + 1))
-              return ids, labels
-
-          encoded = []
-          for conv in dict_convs:
-              ids, labs = encode_conv(conv)
-              ids, labs = ids[:256], labs[:256]
-              if any(x != -100 for x in labs):
-                  encoded.append((ids, labs))
-
-          config = LlamaConfig(
-              vocab_size=tokenizer.vocab_size, hidden_size=256, intermediate_size=512,
-              num_hidden_layers=5, num_attention_heads=4, num_key_value_heads=4,
-              max_position_embeddings=512, tie_word_embeddings=False,
-              bos_token_id=tokenizer.bos_token_id, eos_token_id=tokenizer.eos_token_id,
-              pad_token_id=tokenizer.pad_token_id, unk_token_id=tokenizer.unk_token_id,
-              attention_dropout=0.08,
-          )
-          model = LlamaForCausalLM(config)
-
-          def make_batch(batch):
-              ml = max(len(x[0]) for x in batch)
-              inp, lab, mask = [], [], []
-              for ids, labs in batch:
-                  pad = ml - len(ids)
-                  inp.append(ids + [tokenizer.pad_token_id] * pad)
-                  lab.append(labs + [-100] * pad)
-                  mask.append([1] * len(ids) + [0] * pad)
-              return torch.tensor(inp), torch.tensor(lab), torch.tensor(mask)
-
-          optimizer = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=0.01)
-          rng = random.Random(42)
-          model.train()
-          for step in range(1200):
-              lr = 1.2e-3 * (step + 1) / 100 if step < 100 else 1.2e-3 * 0.5 * (1 + math.cos(math.pi * (step - 100) / 1100))
-              for pg in optimizer.param_groups: pg["lr"] = lr
-              batch = [encoded[rng.randrange(len(encoded))] for _ in range(16)]
-              inp, lab, mask = make_batch(batch)
-              out = model(input_ids=inp, attention_mask=mask)
-              loss = F.cross_entropy(out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1)), lab[:, 1:].contiguous().view(-1), ignore_index=-100, label_smoothing=0.02)
-              loss.backward()
-              torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-              optimizer.step(); optimizer.zero_grad()
-              if step % 300 == 0: print(f"[DICT] step {step}, loss {loss.item():.4f}")
-
-          torch.save(model.state_dict(), "dict_state.pt")
-          EOF
-          python train_dict.py
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dict-ckpt
-          path: dict_state.pt
-
-  train_goog:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install tools
-        run: |
-          pip install --upgrade pip
-          pip install typing-extensions sympy networkx jinja2 fsspec filelock numpy
-          pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install transformers sentencepiece protobuf gguf safetensors google-genai
-
-      - name: Train Goog (Gemini + Wikipedia + DDG)
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          cat << 'EOF' > train_goog.py
-          import math, random, re, os, time, json, urllib.request, urllib.parse
-          import torch
-          import torch.nn.functional as F
-          from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
-
-          torch.set_num_threads(4)
-          torch.manual_seed(42)
-          random.seed(42)
-
-          tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer", use_fast=False)
-          tokenizer.pad_token = tokenizer.unk_token
-          tokenizer.pad_token_id = tokenizer.unk_token_id
+          tokenizer = LlamaTokenizer(vocab_file="spm.model")
+          tokenizer.pad_token = "<pad>"
+          tokenizer.unk_token = "<unk>"
+          tokenizer.bos_token = "<s>"
+          tokenizer.eos_token = "</s>"
+          tokenizer.pad_token_id = 0
+          tokenizer.unk_token_id = 1
+          tokenizer.bos_token_id = 2
+          tokenizer.eos_token_id = 3
           eos = tokenizer.eos_token
 
-          def one_sentence(text, max_words=20):
-              text = " ".join(text.split()).strip()
-              if not text: return ""
-              m = re.match(r"([^.!?]+[.!?])", text)
-              if m: text = m.group(1).strip()
-              return text if len(text.split()) <= max_words else ""
-
-          pairs = []
-
-          # Path 1: Gemini teaching (optional secret)
-          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-          if api_key:
-              print("GEMINI_API_KEY found, generating teaching Q&A...")
-              try:
-                  from google import genai
-                  client = genai.Client(api_key=api_key)
-                  topics = [
-                      "animals and pets", "nature and weather", "space and planets",
-                      "science and energy", "daily life and school", "food and plants",
-                      "computers and machines", "geography and places",
-                      "health and body", "history and famous people",
-                      "simple math concepts", "sports and games",
-                      "music and art", "books and stories", "transport and travel"
-                  ]
-                  model_name = None
-                  for m in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-3.5-flash"]:
-                      try:
-                          test = client.models.generate_content(model=m, contents="Say OK")
-                          if test and test.text:
-                              model_name = m
-                              print("Gemini model ready:", m)
-                              break
-                      except Exception as e:
-                          print(f"Model {m} not usable: {e}")
-                  if model_name:
-                      for topic in topics:
-                          prompt = (
-                              f"Generate 10 simple question and answer pairs about {topic} "
-                              f"for a small language model. Format each pair on one line as: "
-                              f"Q: <question> | A: <one short sentence answer>. "
-                              f"Keep answers accurate and under 20 words."
-                          )
-                          try:
-                              resp = client.models.generate_content(model=model_name, contents=prompt)
-                              text = resp.text or ""
-                              for line in text.splitlines():
-                                  m2 = re.search(r"Q:\s*(.+?)\s*\|\s*A:\s*(.+)", line, re.IGNORECASE)
-                                  if m2:
-                                      q = one_sentence(m2.group(1), max_words=14)
-                                      a = one_sentence(m2.group(2), max_words=20)
-                                      if q and a:
-                                          pairs.append([("user", q), ("assistant", a)])
-                              time.sleep(1.5)
-                          except Exception as e:
-                              print(f"Gemini topic failed ({topic}): {e}")
-                              time.sleep(2)
-              except Exception as e:
-                  print("Gemini setup failed:", e)
-          else:
-              print("No GEMINI_API_KEY secret. Using free Wikipedia/DDG search data...")
-
-          # Path 2: Wikipedia random summaries (free)
-          if len(pairs) < 40:
-              print("Fetching random Wikipedia pages...")
-              try:
-                  url = "https://en.wikipedia.org/w/api.php?action=query&list=random&rnnamespace=0&rnlimit=40&format=json"
-                  req = urllib.request.Request(url, headers={"User-Agent": "NeoRookTrainer/1.0"})
-                  with urllib.request.urlopen(req, timeout=20) as r:
-                      data = json.loads(r.read().decode("utf-8"))
-                  titles = [item["title"] for item in data["query"]["random"]]
-                  print("Random titles fetched:", len(titles))
-                  for title in titles:
-                      if len(pairs) >= 150:
-                          break
-                      try:
-                          sum_url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(title.replace(" ", "_"))
-                          req2 = urllib.request.Request(sum_url, headers={"User-Agent": "NeoRookTrainer/1.0"})
-                          with urllib.request.urlopen(req2, timeout=15) as r2:
-                              sdata = json.loads(r2.read().decode("utf-8"))
-                          extract = " ".join((sdata.get("extract") or "").split()).strip()
-                          if len(extract) < 30:
-                              continue
-                          ans = one_sentence(extract, max_words=22)
-                          if ans:
-                              pairs.append([("user", f"What is {title}?"), ("assistant", ans)])
-                              pairs.append([("user", f"Tell me about {title}."), ("assistant", ans)])
-                      except Exception as e:
-                          print("Wiki summary failed:", title, e)
-                      time.sleep(0.1)
-              except Exception as e:
-                  print("Wikipedia random failed:", e)
-
-          # Path 3: DuckDuckGo Instant Answers (free)
-          if len(pairs) < 40:
-              print("Fetching DuckDuckGo instant answers...")
-              terms = ["sun", "moon", "water", "computer", "dictionary", "robot", "music", "ocean", "mountain", "river"]
-              for term in terms:
-                  try:
-                      q = urllib.parse.quote(term)
-                      ddg_url = f"https://api.duckduckgo.com/?q={q}&format=json&no_html=1"
-                      req = urllib.request.Request(ddg_url, headers={"User-Agent": "NeoRookTrainer/1.0"})
-                      with urllib.request.urlopen(req, timeout=15) as r:
-                          ddata = json.loads(r.read().decode("utf-8"))
-                      abstract = " ".join((ddata.get("AbstractText") or "").split()).strip()
-                      if len(abstract) > 20:
-                          ans = one_sentence(abstract, max_words=20)
-                          if ans:
-                              pairs.append([("user", f"What is {term}?"), ("assistant", ans)])
-                  except Exception as e:
-                      print("DDG failed:", term, e)
-                  time.sleep(0.2)
-
-          if len(pairs) < 10:
-              pairs = [
-                  [("user", "What is the sun?"), ("assistant", "The sun is the bright star that gives light and warmth to Earth.")],
-                  [("user", "What is the moon?"), ("assistant", "The moon is the natural satellite that orbits Earth at night.")],
-                  [("user", "What is water?"), ("assistant", "Water is a clear liquid that living things need to survive.")],
-              ]
-
-          seen = set()
-          dedup = []
-          for conv in pairs:
-              key = conv[0][1].strip().lower()
-              if key in seen: continue
-              seen.add(key)
-              dedup.append(conv)
-          pairs = dedup
-          print("Total Goog Q&A pairs:", len(pairs))
-
           tokenizer.chat_template = (
               "{% for message in messages %}"
               "{% if message['role'] == 'user' %}user: {{ message['content'] }}\n"
@@ -684,6 +312,14 @@ jobs:
               "{% if add_generation_prompt %}assistant:{% endif %}"
           )
 
+          os.makedirs("neonknight_hf", exist_ok=True)
+          tokenizer.save_pretrained("neonknight_hf")
+          shutil.copy("spm.model", "neonknight_hf/tokenizer.model")
+          print("Vocab size:", len(tokenizer))
+
+          # ---------------------------------------------------------
+          # 3. Encode with assistant-only loss masking
+          # ---------------------------------------------------------
           def encode_conv(conv):
               ids, labels = [], []
               for role, text in conv:
@@ -700,25 +336,35 @@ jobs:
               return ids, labels
 
           encoded = []
-          for conv in pairs:
+          max_seq_len = 160
+          for conv in conversations:
               ids, labs = encode_conv(conv)
-              ids, labs = ids[:256], labs[:256]
+              ids, labs = ids[:max_seq_len], labs[:max_seq_len]
               if any(x != -100 for x in labs):
                   encoded.append((ids, labs))
-          print("Encoded Goog examples:", len(encoded))
 
-          if len(encoded) == 0:
-              conv = [("user", "What is the sun?"), ("assistant", "The sun is the bright star that gives light and warmth to Earth.")]
-              ids, labs = encode_conv(conv)
-              encoded.append((ids[:256], labs[:256]))
+          random.shuffle(encoded)
+          split = int(len(encoded) * 0.92)
+          train_enc, val_enc = encoded[:split], encoded[split:]
+          print("Train / Val:", len(train_enc), len(val_enc))
 
+          # ---------------------------------------------------------
+          # 4. 8-layer single model from random weights
+          # ---------------------------------------------------------
           config = LlamaConfig(
-              vocab_size=tokenizer.vocab_size, hidden_size=256, intermediate_size=512,
-              num_hidden_layers=5, num_attention_heads=4, num_key_value_heads=4,
-              max_position_embeddings=512, tie_word_embeddings=False,
-              bos_token_id=tokenizer.bos_token_id, eos_token_id=tokenizer.eos_token_id,
-              pad_token_id=tokenizer.pad_token_id, unk_token_id=tokenizer.unk_token_id,
-              attention_dropout=0.08,
+              vocab_size=len(tokenizer),
+              hidden_size=256,
+              intermediate_size=512,
+              num_hidden_layers=8,
+              num_attention_heads=4,
+              num_key_value_heads=4,
+              max_position_embeddings=256,
+              tie_word_embeddings=False,
+              bos_token_id=2,
+              eos_token_id=3,
+              pad_token_id=0,
+              unk_token_id=1,
+              attention_dropout=0.05,
           )
           model = LlamaForCausalLM(config)
 
@@ -730,104 +376,95 @@ jobs:
                   inp.append(ids + [tokenizer.pad_token_id] * pad)
                   lab.append(labs + [-100] * pad)
                   mask.append([1] * len(ids) + [0] * pad)
-              return torch.tensor(inp), torch.tensor(lab), torch.tensor(mask)
+              return (
+                  torch.tensor(inp, dtype=torch.long),
+                  torch.tensor(lab, dtype=torch.long),
+                  torch.tensor(mask, dtype=torch.long),
+              )
 
-          optimizer = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=0.01)
+          optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=0.01)
+          steps = 900
+          batch_size = 16
+          warmup = 80
           rng = random.Random(42)
           model.train()
-          for step in range(1200):
-              lr = 1.2e-3 * (step + 1) / 100 if step < 100 else 1.2e-3 * 0.5 * (1 + math.cos(math.pi * (step - 100) / 1100))
-              for pg in optimizer.param_groups: pg["lr"] = lr
-              batch = [encoded[rng.randrange(len(encoded))] for _ in range(16)]
+
+          for step in range(steps):
+              if step < warmup:
+                  lr = 2e-3 * (step + 1) / warmup
+              else:
+                  lr = 2e-3 * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (steps - warmup)))
+              for pg in optimizer.param_groups:
+                  pg["lr"] = lr
+
+              batch = [train_enc[rng.randrange(len(train_enc))] for _ in range(batch_size)]
               inp, lab, mask = make_batch(batch)
               out = model(input_ids=inp, attention_mask=mask)
-              loss = F.cross_entropy(out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1)), lab[:, 1:].contiguous().view(-1), ignore_index=-100, label_smoothing=0.02)
+              logits = out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1))
+              shift = lab[:, 1:].contiguous().view(-1)
+              loss = F.cross_entropy(logits, shift, ignore_index=-100, label_smoothing=0.02)
               loss.backward()
               torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-              optimizer.step(); optimizer.zero_grad()
-              if step % 300 == 0: print(f"[GOOG] step {step}, loss {loss.item():.4f}")
+              optimizer.step()
+              optimizer.zero_grad()
 
-          torch.save(model.state_dict(), "goog_state.pt")
-          EOF
-          python train_goog.py
+              if step % 150 == 0:
+                  print(f"step {step}, lr {lr:.5f}, loss {loss.item():.4f}")
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: goog-ckpt
-          path: goog_state.pt
+          # ---------------------------------------------------------
+          # 5. Automated QA Gate (blocks broken builds)
+          # ---------------------------------------------------------
+          model.eval()
+          qa_cases = [
+              ("Hello", ["hello", "neonknight"], 16),
+              ("Whats 1+1", ["2"], 12),
+              ("Who are you?", ["neonknight"], 16),
+              ("Where do dogs live?", ["dog", "outside", "people"], 16),
+              ("Define mountain.", ["mountain", "hill", "land"], 20),
+          ]
 
-  merge:
-    needs: [train_core, train_books, train_dict, train_goog]
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install tools
-        run: |
-          pip install --upgrade pip
-          pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install transformers sentencepiece protobuf gguf safetensors numpy
-
-      - name: Download all checkpoints
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Merge 4 Brains (Model Soup) and Convert to GGUF
-        run: |
-          cat << 'EOF' > merge_aver.py
-          import os, torch
-          from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
-
-          core_state = torch.load("artifacts/core-ckpt/core_state.pt", map_location="cpu")
-          books_state = torch.load("artifacts/books-ckpt/books_state.pt", map_location="cpu")
-          dict_state = torch.load("artifacts/dict-ckpt/dict_state.pt", map_location="cpu")
-          goog_state = torch.load("artifacts/goog-ckpt/goog_state.pt", map_location="cpu")
-
-          tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer", use_fast=False)
-          tokenizer.pad_token = tokenizer.unk_token
-          tokenizer.pad_token_id = tokenizer.unk_token_id
-          tokenizer.chat_template = (
-              "{% for message in messages %}"
-              "{% if message['role'] == 'user' %}user: {{ message['content'] }}\n"
-              "{% elif message['role'] == 'assistant' %}assistant: {{ message['content'] }}{{ eos_token }}\n"
-              "{% endif %}{% endfor %}"
-              "{% if add_generation_prompt %}assistant:{% endif %}"
-          )
-
-          config = LlamaConfig(
-              vocab_size=tokenizer.vocab_size, hidden_size=256, intermediate_size=512,
-              num_hidden_layers=5, num_attention_heads=4, num_key_value_heads=4,
-              max_position_embeddings=512, tie_word_embeddings=False,
-              bos_token_id=tokenizer.bos_token_id, eos_token_id=tokenizer.eos_token_id,
-              pad_token_id=tokenizer.pad_token_id, unk_token_id=tokenizer.unk_token_id,
-          )
-          model = LlamaForCausalLM(config)
-
-          merged = {}
-          w_core, w_books, w_dict, w_goog = 0.40, 0.20, 0.20, 0.20
-          for k in core_state.keys():
-              if k in books_state and k in dict_state and k in goog_state and core_state[k].dtype.is_floating_point:
-                  merged[k] = (
-                      w_core * core_state[k]
-                      + w_books * books_state[k]
-                      + w_dict * dict_state[k]
-                      + w_goog * goog_state[k]
+          passed = 0
+          print("\n=== QA GATE ===")
+          for prompt, keywords, max_words in qa_cases:
+              full = f"user: {prompt}\nassistant:"
+              ids = tokenizer(full, return_tensors="pt", add_special_tokens=False)["input_ids"]
+              with torch.no_grad():
+                  gen = model.generate(
+                      ids,
+                      max_new_tokens=32,
+                      do_sample=False,
+                      eos_token_id=tokenizer.eos_token_id,
+                      pad_token_id=tokenizer.pad_token_id,
                   )
-              else:
-                  merged[k] = core_state[k]
-          model.load_state_dict(merged)
-          model.save_pretrained("neorook_hf", safe_serialization=False)
-          tokenizer.save_pretrained("neorook_hf")
-          print("4-Brain Model Soup complete.")
-          EOF
-          python merge_aver.py
+              text = tokenizer.decode(gen[0], skip_special_tokens=True)
+              reply = text.split("assistant:", 1)[-1].strip()
+              reply_clean = reply.split("\n")[0].strip()
+              words = reply_clean.split()
 
+              ok_len = 0 < len(words) <= max_words
+              ok_loop = "user:" not in reply_clean and "assistant:" not in reply_clean
+              ok_kw = any(k in reply_clean.lower() for k in keywords)
+              ok = ok_len and ok_loop and ok_kw
+              if ok:
+                  passed += 1
+              print(f"[{'PASS' if ok else 'FAIL'}] {prompt!r} -> {reply_clean!r}")
+
+          print(f"QA SCORE: {passed}/{len(qa_cases)}")
+          if passed < 4:
+              print("QA gate failed: refusing to convert/upload broken model.")
+              sys.exit(1)
+
+          model.save_pretrained("neonknight_hf", safe_serialization=False)
+          tokenizer.save_pretrained("neonknight_hf")
+          print("Pilot passed QA and saved.")
+          EOF
+          python train_pilot.py
+
+      - name: Convert to GGUF
+        run: |
           git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
 
-          # Safe patch for SPM/Llama tokenizer pre-tokenizer detection
+          # Patch fallback for tokenizer pre-tokenizer detection if needed
           python - << 'EOF'
           import pathlib
           for p in pathlib.Path("llama.cpp").rglob("*.py"):
@@ -843,10 +480,11 @@ jobs:
                   print("Patched:", p)
           EOF
 
-          python llama.cpp/convert_hf_to_gguf.py neorook_hf --outfile neorook.gguf --outtype f16
-          ls -lh neorook.gguf
+          python llama.cpp/convert_hf_to_gguf.py neonknight_hf --outfile neonknight.gguf --outtype f16
+          ls -lh neonknight.gguf
 
-      - uses: actions/upload-artifact@v4
+      - name: Save NeonKnight GGUF
+        uses: actions/upload-artifact@v4
         with:
-          name: neorook-gguf
-          path: neorook.gguf
+          name: neonknight-gguf
+          path: neonknight.gguf
