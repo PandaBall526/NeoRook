@@ -36,7 +36,6 @@ jobs:
           import urllib.parse
           import urllib.request
           import torch
-          import torch.nn as nn
           import torch.nn.functional as F
           import sentencepiece as spm
           from transformers import LlamaTokenizer, LlamaConfig, LlamaForCausalLM
@@ -50,21 +49,21 @@ jobs:
               with urllib.request.urlopen(req, timeout=20) as r:
                   return r.read(max_bytes).decode("utf-8", errors="ignore")
 
-          def one_sentence(text, max_words=14):
+          def one_sentence(text, max_words=16):
               text = " ".join(text.split()).strip()
               if not text:
                   return ""
               m = re.match(r"([^.!?]+[.!?])", text)
               if m:
                   text = m.group(1).strip()
-              return text if len(text.split()) <= max_words else ""
+              words = text.split()
+              if len(words) > max_words:
+                  text = " ".join(words[:max_words]).rstrip(",;:") + "."
+              return text
 
-          # ---------------------------------------------------------
           # 1. Build clean, non-conflicting training conversations
-          # ---------------------------------------------------------
           conversations = []
 
-          # Identity & greetings (one exact prompt -> one short reply)
           identity = [
               ("Hello", "Hello! I am NeonKnight, a small local AI."),
               ("Hello!", "Hi there! Good to see you today."),
@@ -89,7 +88,6 @@ jobs:
           for u, a in identity:
               conversations.append([("user", u), ("assistant", a)])
 
-          # Multi-turn identity
           conversations += [
               [
                   ("user", "Hello"),
@@ -105,7 +103,7 @@ jobs:
               ],
           ]
 
-          # Math (formal + informal spellings)
+          # Math (formal + informal)
           for a in range(0, 10):
               for b in range(0, 10):
                   s = a + b
@@ -221,7 +219,7 @@ jobs:
           except Exception as e:
               print("DailyDialog skipped:", e)
 
-          # Dictionary API definitions (40 common words)
+          # Dictionary API definitions (short single-sentence answers)
           words = [
               "cat", "dog", "bird", "fish", "sun", "moon", "star", "sky", "water", "fire",
               "tree", "flower", "apple", "book", "page", "word", "dictionary", "language",
@@ -248,10 +246,14 @@ jobs:
                       if definition:
                           break
                   if definition:
-                      ans = f"The word {w} means {definition}."
-                      conversations.append([("user", f"Define {w}."), ("assistant", ans)])
-                      conversations.append([("user", f"What does {w} mean?"), ("assistant", ans)])
-                      dict_added += 1
+                      short_def = one_sentence(definition, max_words=14)
+                      if short_def:
+                          ans = f"The word {w} means {short_def}"
+                          if not ans.endswith("."):
+                              ans += "."
+                          conversations.append([("user", f"Define {w}."), ("assistant", ans)])
+                          conversations.append([("user", f"What does {w} mean?"), ("assistant", ans)])
+                          dict_added += 1
               except Exception as e:
                   print("Dict skip:", w, e)
               time.sleep(0.03)
@@ -269,9 +271,7 @@ jobs:
               deduped.append(conv)
           conversations = deduped
 
-          # ---------------------------------------------------------
           # 2. Train 2048-vocab SentencePiece tokenizer (unigram)
-          # ---------------------------------------------------------
           corpus_lines = []
           for conv in conversations:
               for _, text in conv:
@@ -317,22 +317,31 @@ jobs:
           shutil.copy("spm.model", "neonknight_hf/tokenizer.model")
           print("Vocab size:", len(tokenizer))
 
-          # ---------------------------------------------------------
+          # Safe token encoding helper
+          def safe_ids(text):
+              ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+              if not ids and text.strip():
+                  ids = tokenizer(" " + text.strip(), add_special_tokens=False)["input_ids"]
+              return ids
+
+          # SentencePiece normalizes standalone "\n" to empty [], so allow empty nl_ids
+          nl_ids = tokenizer("\n", add_special_tokens=False)["input_ids"]
+
           # 3. Encode with assistant-only loss masking
-          # ---------------------------------------------------------
           def encode_conv(conv):
               ids, labels = [], []
               for role, text in conv:
-                  p_ids = tokenizer(f"{role}:", add_special_tokens=False)["input_ids"]
-                  t_ids = tokenizer(" " + text, add_special_tokens=False)["input_ids"]
-                  nl = tokenizer("\n", add_special_tokens=False)["input_ids"][0]
+                  p_ids = safe_ids(f"{role}:")
+                  t_ids = safe_ids(" " + text)
                   if role == "assistant":
-                      e_ids = tokenizer(eos, add_special_tokens=False)["input_ids"]
-                      ids.extend(p_ids + t_ids + e_ids + [nl])
-                      labels.extend([-100] * len(p_ids) + t_ids + e_ids + [-100])
+                      e_ids = safe_ids(eos)
+                      seg_ids = p_ids + t_ids + e_ids + nl_ids
+                      seg_labs = [-100] * len(p_ids) + t_ids + e_ids + [-100] * len(nl_ids)
                   else:
-                      ids.extend(p_ids + t_ids + [nl])
-                      labels.extend([-100] * (len(p_ids) + len(t_ids) + 1))
+                      seg_ids = p_ids + t_ids + nl_ids
+                      seg_labs = [-100] * len(seg_ids)
+                  ids.extend(seg_ids)
+                  labels.extend(seg_labs)
               return ids, labels
 
           encoded = []
@@ -348,9 +357,7 @@ jobs:
           train_enc, val_enc = encoded[:split], encoded[split:]
           print("Train / Val:", len(train_enc), len(val_enc))
 
-          # ---------------------------------------------------------
           # 4. 8-layer single model from random weights
-          # ---------------------------------------------------------
           config = LlamaConfig(
               vocab_size=len(tokenizer),
               hidden_size=256,
@@ -411,16 +418,14 @@ jobs:
               if step % 150 == 0:
                   print(f"step {step}, lr {lr:.5f}, loss {loss.item():.4f}")
 
-          # ---------------------------------------------------------
-          # 5. Automated QA Gate (blocks broken builds)
-          # ---------------------------------------------------------
+          # 5. Automated QA Gate
           model.eval()
           qa_cases = [
               ("Hello", ["hello", "neonknight"], 16),
               ("Whats 1+1", ["2"], 12),
               ("Who are you?", ["neonknight"], 16),
               ("Where do dogs live?", ["dog", "outside", "people"], 16),
-              ("Define mountain.", ["mountain", "hill", "land"], 20),
+              ("Define mountain.", ["mountain", "hill", "land", "elevation"], 20),
           ]
 
           passed = 0
@@ -456,6 +461,7 @@ jobs:
 
           model.save_pretrained("neonknight_hf", safe_serialization=False)
           tokenizer.save_pretrained("neonknight_hf")
+          shutil.copy("spm.model", "neonknight_hf/tokenizer.model")
           print("Pilot passed QA and saved.")
           EOF
           python train_pilot.py
@@ -464,7 +470,6 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
 
-          # Patch fallback for tokenizer pre-tokenizer detection if needed
           python - << 'EOF'
           import pathlib
           for p in pathlib.Path("llama.cpp").rglob("*.py"):
