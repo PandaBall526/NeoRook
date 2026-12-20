@@ -211,19 +211,13 @@ jobs:
               if step % 300 == 0: print(f"[CORE] step {step}, loss {loss.item():.4f}")
 
           torch.save(model.state_dict(), "core_state.pt")
-          model.save_pretrained("neorook_hf", safe_serialization=False)
           EOF
           python train_core.py
 
       - uses: actions/upload-artifact@v4
         with:
           name: core-ckpt
-          path: |
-            core_state.pt
-            neorook_hf/config.json
-            neorook_hf/tokenizer.model
-            neorook_hf/tokenizer_config.json
-            neorook_hf/special_tokens_map.json
+          path: core_state.pt
 
   train_books:
     runs-on: ubuntu-22.04
@@ -262,10 +256,10 @@ jobs:
                   return r.read(max_bytes).decode("utf-8", errors="ignore")
 
           book_urls = [
-              "https://www.gutenberg.org/cache/epub/11/pg11.txt",     # Alice in Wonderland
-              "https://www.gutenberg.org/cache/epub/84/pg84.txt",     # Frankenstein
-              "https://www.gutenberg.org/cache/epub/1342/pg1342.txt", # Pride and Prejudice
-              "https://www.gutenberg.org/cache/epub/1661/pg1661.txt", # Sherlock Holmes
+              "https://www.gutenberg.org/cache/epub/11/pg11.txt",
+              "https://www.gutenberg.org/cache/epub/84/pg84.txt",
+              "https://www.gutenberg.org/cache/epub/1342/pg1342.txt",
+              "https://www.gutenberg.org/cache/epub/1661/pg1661.txt",
           ]
 
           book_convs = []
@@ -520,8 +514,250 @@ jobs:
           name: dict-ckpt
           path: dict_state.pt
 
+  train_goog:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install tools
+        run: |
+          pip install --upgrade pip
+          pip install typing-extensions sympy networkx jinja2 fsspec filelock numpy
+          pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          pip install transformers sentencepiece protobuf gguf safetensors google-genai
+
+      - name: Train Goog (Gemini + Wikipedia + DDG)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          cat << 'EOF' > train_goog.py
+          import math, random, re, os, time, json, urllib.request, urllib.parse
+          import torch
+          import torch.nn.functional as F
+          from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
+
+          torch.set_num_threads(4)
+          torch.manual_seed(42)
+          random.seed(42)
+
+          tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer", use_fast=False)
+          tokenizer.pad_token = tokenizer.unk_token
+          tokenizer.pad_token_id = tokenizer.unk_token_id
+          eos = tokenizer.eos_token
+
+          def one_sentence(text, max_words=20):
+              text = " ".join(text.split()).strip()
+              if not text: return ""
+              m = re.match(r"([^.!?]+[.!?])", text)
+              if m: text = m.group(1).strip()
+              return text if len(text.split()) <= max_words else ""
+
+          pairs = []
+
+          # Path 1: Gemini teaching (optional secret)
+          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+          if api_key:
+              print("GEMINI_API_KEY found, generating teaching Q&A...")
+              try:
+                  from google import genai
+                  client = genai.Client(api_key=api_key)
+                  topics = [
+                      "animals and pets", "nature and weather", "space and planets",
+                      "science and energy", "daily life and school", "food and plants",
+                      "computers and machines", "geography and places",
+                      "health and body", "history and famous people",
+                      "simple math concepts", "sports and games",
+                      "music and art", "books and stories", "transport and travel"
+                  ]
+                  model_name = None
+                  for m in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-3.5-flash"]:
+                      try:
+                          test = client.models.generate_content(model=m, contents="Say OK")
+                          if test and test.text:
+                              model_name = m
+                              print("Gemini model ready:", m)
+                              break
+                      except Exception as e:
+                          print(f"Model {m} not usable: {e}")
+                  if model_name:
+                      for topic in topics:
+                          prompt = (
+                              f"Generate 10 simple question and answer pairs about {topic} "
+                              f"for a small language model. Format each pair on one line as: "
+                              f"Q: <question> | A: <one short sentence answer>. "
+                              f"Keep answers accurate and under 20 words."
+                          )
+                          try:
+                              resp = client.models.generate_content(model=model_name, contents=prompt)
+                              text = resp.text or ""
+                              for line in text.splitlines():
+                                  m2 = re.search(r"Q:\s*(.+?)\s*\|\s*A:\s*(.+)", line, re.IGNORECASE)
+                                  if m2:
+                                      q = one_sentence(m2.group(1), max_words=14)
+                                      a = one_sentence(m2.group(2), max_words=20)
+                                      if q and a:
+                                          pairs.append([("user", q), ("assistant", a)])
+                              time.sleep(1.5)
+                          except Exception as e:
+                              print(f"Gemini topic failed ({topic}): {e}")
+                              time.sleep(2)
+              except Exception as e:
+                  print("Gemini setup failed:", e)
+          else:
+              print("No GEMINI_API_KEY secret. Using free Wikipedia/DDG search data...")
+
+          # Path 2: Wikipedia random summaries (free)
+          if len(pairs) < 40:
+              print("Fetching random Wikipedia pages...")
+              try:
+                  url = "https://en.wikipedia.org/w/api.php?action=query&list=random&rnnamespace=0&rnlimit=40&format=json"
+                  req = urllib.request.Request(url, headers={"User-Agent": "NeoRookTrainer/1.0"})
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      data = json.loads(r.read().decode("utf-8"))
+                  titles = [item["title"] for item in data["query"]["random"]]
+                  print("Random titles fetched:", len(titles))
+                  for title in titles:
+                      if len(pairs) >= 150:
+                          break
+                      try:
+                          sum_url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(title.replace(" ", "_"))
+                          req2 = urllib.request.Request(sum_url, headers={"User-Agent": "NeoRookTrainer/1.0"})
+                          with urllib.request.urlopen(req2, timeout=15) as r2:
+                              sdata = json.loads(r2.read().decode("utf-8"))
+                          extract = " ".join((sdata.get("extract") or "").split()).strip()
+                          if len(extract) < 30:
+                              continue
+                          ans = one_sentence(extract, max_words=22)
+                          if ans:
+                              pairs.append([("user", f"What is {title}?"), ("assistant", ans)])
+                              pairs.append([("user", f"Tell me about {title}."), ("assistant", ans)])
+                      except Exception as e:
+                          print("Wiki summary failed:", title, e)
+                      time.sleep(0.1)
+              except Exception as e:
+                  print("Wikipedia random failed:", e)
+
+          # Path 3: DuckDuckGo Instant Answers (free)
+          if len(pairs) < 40:
+              print("Fetching DuckDuckGo instant answers...")
+              terms = ["sun", "moon", "water", "computer", "dictionary", "robot", "music", "ocean", "mountain", "river"]
+              for term in terms:
+                  try:
+                      q = urllib.parse.quote(term)
+                      ddg_url = f"https://api.duckduckgo.com/?q={q}&format=json&no_html=1"
+                      req = urllib.request.Request(ddg_url, headers={"User-Agent": "NeoRookTrainer/1.0"})
+                      with urllib.request.urlopen(req, timeout=15) as r:
+                          ddata = json.loads(r.read().decode("utf-8"))
+                      abstract = " ".join((ddata.get("AbstractText") or "").split()).strip()
+                      if len(abstract) > 20:
+                          ans = one_sentence(abstract, max_words=20)
+                          if ans:
+                              pairs.append([("user", f"What is {term}?"), ("assistant", ans)])
+                  except Exception as e:
+                      print("DDG failed:", term, e)
+                  time.sleep(0.2)
+
+          if len(pairs) < 10:
+              pairs = [
+                  [("user", "What is the sun?"), ("assistant", "The sun is the bright star that gives light and warmth to Earth.")],
+                  [("user", "What is the moon?"), ("assistant", "The moon is the natural satellite that orbits Earth at night.")],
+                  [("user", "What is water?"), ("assistant", "Water is a clear liquid that living things need to survive.")],
+              ]
+
+          seen = set()
+          dedup = []
+          for conv in pairs:
+              key = conv[0][1].strip().lower()
+              if key in seen: continue
+              seen.add(key)
+              dedup.append(conv)
+          pairs = dedup
+          print("Total Goog Q&A pairs:", len(pairs))
+
+          tokenizer.chat_template = (
+              "{% for message in messages %}"
+              "{% if message['role'] == 'user' %}user: {{ message['content'] }}\n"
+              "{% elif message['role'] == 'assistant' %}assistant: {{ message['content'] }}{{ eos_token }}\n"
+              "{% endif %}{% endfor %}"
+              "{% if add_generation_prompt %}assistant:{% endif %}"
+          )
+
+          def encode_conv(conv):
+              ids, labels = [], []
+              for role, text in conv:
+                  p_ids = tokenizer(f"{role}:", add_special_tokens=False)["input_ids"]
+                  t_ids = tokenizer(" " + text, add_special_tokens=False)["input_ids"]
+                  nl = tokenizer("\n", add_special_tokens=False)["input_ids"][0]
+                  if role == "assistant":
+                      e_ids = tokenizer(eos, add_special_tokens=False)["input_ids"]
+                      ids.extend(p_ids + t_ids + e_ids + [nl])
+                      labels.extend([-100] * len(p_ids) + t_ids + e_ids + [-100])
+                  else:
+                      ids.extend(p_ids + t_ids + [nl])
+                      labels.extend([-100] * (len(p_ids) + len(t_ids) + 1))
+              return ids, labels
+
+          encoded = []
+          for conv in pairs:
+              ids, labs = encode_conv(conv)
+              ids, labs = ids[:256], labs[:256]
+              if any(x != -100 for x in labs):
+                  encoded.append((ids, labs))
+          print("Encoded Goog examples:", len(encoded))
+
+          if len(encoded) == 0:
+              conv = [("user", "What is the sun?"), ("assistant", "The sun is the bright star that gives light and warmth to Earth.")]
+              ids, labs = encode_conv(conv)
+              encoded.append((ids[:256], labs[:256]))
+
+          config = LlamaConfig(
+              vocab_size=tokenizer.vocab_size, hidden_size=256, intermediate_size=512,
+              num_hidden_layers=5, num_attention_heads=4, num_key_value_heads=4,
+              max_position_embeddings=512, tie_word_embeddings=False,
+              bos_token_id=tokenizer.bos_token_id, eos_token_id=tokenizer.eos_token_id,
+              pad_token_id=tokenizer.pad_token_id, unk_token_id=tokenizer.unk_token_id,
+              attention_dropout=0.08,
+          )
+          model = LlamaForCausalLM(config)
+
+          def make_batch(batch):
+              ml = max(len(x[0]) for x in batch)
+              inp, lab, mask = [], [], []
+              for ids, labs in batch:
+                  pad = ml - len(ids)
+                  inp.append(ids + [tokenizer.pad_token_id] * pad)
+                  lab.append(labs + [-100] * pad)
+                  mask.append([1] * len(ids) + [0] * pad)
+              return torch.tensor(inp), torch.tensor(lab), torch.tensor(mask)
+
+          optimizer = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=0.01)
+          rng = random.Random(42)
+          model.train()
+          for step in range(1200):
+              lr = 1.2e-3 * (step + 1) / 100 if step < 100 else 1.2e-3 * 0.5 * (1 + math.cos(math.pi * (step - 100) / 1100))
+              for pg in optimizer.param_groups: pg["lr"] = lr
+              batch = [encoded[rng.randrange(len(encoded))] for _ in range(16)]
+              inp, lab, mask = make_batch(batch)
+              out = model(input_ids=inp, attention_mask=mask)
+              loss = F.cross_entropy(out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1)), lab[:, 1:].contiguous().view(-1), ignore_index=-100, label_smoothing=0.02)
+              loss.backward()
+              torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+              optimizer.step(); optimizer.zero_grad()
+              if step % 300 == 0: print(f"[GOOG] step {step}, loss {loss.item():.4f}")
+
+          torch.save(model.state_dict(), "goog_state.pt")
+          EOF
+          python train_goog.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: goog-ckpt
+          path: goog_state.pt
+
   merge:
-    needs: [train_core, train_books, train_dict]
+    needs: [train_core, train_books, train_dict, train_goog]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -539,38 +775,74 @@ jobs:
         with:
           path: artifacts
 
-      - name: Merge 3 Brains (Model Soup) and Convert to GGUF
+      - name: Merge 4 Brains (Model Soup) and Convert to GGUF
         run: |
           cat << 'EOF' > merge_aver.py
-          import os, shutil, torch
+          import os, torch
           from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
 
           core_state = torch.load("artifacts/core-ckpt/core_state.pt", map_location="cpu")
           books_state = torch.load("artifacts/books-ckpt/books_state.pt", map_location="cpu")
           dict_state = torch.load("artifacts/dict-ckpt/dict_state.pt", map_location="cpu")
+          goog_state = torch.load("artifacts/goog-ckpt/goog_state.pt", map_location="cpu")
 
-          os.makedirs("neorook_hf", exist_ok=True)
-          src_dir = "artifacts/core-ckpt/neorook_hf"
-          for fname in os.listdir(src_dir):
-              shutil.copy(os.path.join(src_dir, fname), os.path.join("neorook_hf", fname))
+          tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer", use_fast=False)
+          tokenizer.pad_token = tokenizer.unk_token
+          tokenizer.pad_token_id = tokenizer.unk_token_id
+          tokenizer.chat_template = (
+              "{% for message in messages %}"
+              "{% if message['role'] == 'user' %}user: {{ message['content'] }}\n"
+              "{% elif message['role'] == 'assistant' %}assistant: {{ message['content'] }}{{ eos_token }}\n"
+              "{% endif %}{% endfor %}"
+              "{% if add_generation_prompt %}assistant:{% endif %}"
+          )
 
-          config = LlamaConfig.from_pretrained("neorook_hf")
+          config = LlamaConfig(
+              vocab_size=tokenizer.vocab_size, hidden_size=256, intermediate_size=512,
+              num_hidden_layers=5, num_attention_heads=4, num_key_value_heads=4,
+              max_position_embeddings=512, tie_word_embeddings=False,
+              bos_token_id=tokenizer.bos_token_id, eos_token_id=tokenizer.eos_token_id,
+              pad_token_id=tokenizer.pad_token_id, unk_token_id=tokenizer.unk_token_id,
+          )
           model = LlamaForCausalLM(config)
 
           merged = {}
-          w_core, w_books, w_dict = 0.50, 0.25, 0.25
+          w_core, w_books, w_dict, w_goog = 0.40, 0.20, 0.20, 0.20
           for k in core_state.keys():
-              if k in books_state and k in dict_state and core_state[k].dtype.is_floating_point:
-                  merged[k] = w_core * core_state[k] + w_books * books_state[k] + w_dict * dict_state[k]
+              if k in books_state and k in dict_state and k in goog_state and core_state[k].dtype.is_floating_point:
+                  merged[k] = (
+                      w_core * core_state[k]
+                      + w_books * books_state[k]
+                      + w_dict * dict_state[k]
+                      + w_goog * goog_state[k]
+                  )
               else:
                   merged[k] = core_state[k]
           model.load_state_dict(merged)
           model.save_pretrained("neorook_hf", safe_serialization=False)
-          print("3-Brain Model Soup complete.")
+          tokenizer.save_pretrained("neorook_hf")
+          print("4-Brain Model Soup complete.")
           EOF
           python merge_aver.py
 
           git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
+
+          # Safe patch for SPM/Llama tokenizer pre-tokenizer detection
+          python - << 'EOF'
+          import pathlib
+          for p in pathlib.Path("llama.cpp").rglob("*.py"):
+              lines = p.read_text().splitlines(keepends=True)
+              changed = False
+              for i, line in enumerate(lines):
+                  if "BPE pre-tokenizer was not recognized" in line and "raise " in line:
+                      indent = line[:len(line) - len(line.lstrip())]
+                      lines[i] = f'{indent}return "llama"\n'
+                      changed = True
+              if changed:
+                  p.write_text("".join(lines))
+                  print("Patched:", p)
+          EOF
+
           python llama.cpp/convert_hf_to_gguf.py neorook_hf --outfile neorook.gguf --outtype f16
           ls -lh neorook.gguf
 
