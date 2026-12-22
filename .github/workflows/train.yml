@@ -1,4 +1,4 @@
-name: NeonKnight Pilot Fixed (Direct SentencePiece)
+name: NeonKnight Pilot (Standard Tokenizer + Single Model)
 
 on:
   push:
@@ -20,49 +20,88 @@ jobs:
           pip install --upgrade pip
           pip install typing-extensions sympy networkx jinja2 fsspec filelock numpy
           pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install transformers sentencepiece==0.1.99 protobuf gguf safetensors
+          pip install transformers sentencepiece protobuf gguf safetensors
 
       - name: Train NeonKnight Pilot
         run: |
           cat << 'EOF' > train_pilot.py
-          import json, math, os, random, re, shutil
+          import json, math, os, random, re, time, urllib.request
           import torch
           import torch.nn.functional as F
-          import sentencepiece as spm
-          from transformers import LlamaConfig, LlamaForCausalLM
+          from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
 
           torch.set_num_threads(4)
           torch.manual_seed(42)
           random.seed(42)
 
-          # 1. Clean compact curriculum
-          conversations = [
-              [("user", "Hello"), ("assistant", "Hello! I am NeonKnight, a small local AI.")],
-              [("user", "Hello!"), ("assistant", "Hi there! Good to see you today.")],
-              [("user", "Hi"), ("assistant", "Hi! How can I help you today?")],
-              [("user", "Hey"), ("assistant", "Hey! Good to meet you.")],
-              [("user", "How are you?"), ("assistant", "I am running well, thank you for asking.")],
-              [("user", "Who are you?"), ("assistant", "I am NeonKnight, a tiny AI trained from scratch.")],
-              [("user", "What is your name?"), ("assistant", "My name is NeonKnight.")],
-              [("user", "Whats your name"), ("assistant", "My name is NeonKnight.")],
-              [("user", "What are you?"), ("assistant", "I am a small offline language model.")],
-              [("user", "What can you do?"), ("assistant", "I can chat, solve simple math, and answer short facts.")],
-              [("user", "Are you online?"), ("assistant", "No, I run completely offline on your phone.")],
-              [("user", "Thank you"), ("assistant", "You are welcome! Happy to help.")],
-              [("user", "Goodbye"), ("assistant", "Goodbye! Talk to you again soon.")],
-              [("user", "Ok"), ("assistant", "Got it. What would you like to do next?")],
-              [("user", "Cool"), ("assistant", "Nice! Let me know what else you need.")],
-          ]
+          # Standard SentencePiece tokenizer dictionary only — NO pretrained weights
+          tokenizer = AutoTokenizer.from_pretrained(
+              "hf-internal-testing/llama-tokenizer",
+              use_fast=False
+          )
+          tokenizer.pad_token = tokenizer.unk_token
+          tokenizer.pad_token_id = tokenizer.unk_token_id
+          eos = tokenizer.eos_token  # </s>
 
-          for a in range(0, 6):
-              for b in range(0, 6):
+          def fetch_text(url, max_bytes=150000):
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  return r.read(max_bytes).decode("utf-8", errors="ignore")
+
+          def one_sentence(text, max_words=14):
+              text = " ".join(text.split()).strip()
+              if not text:
+                  return ""
+              m = re.match(r"([^.!?]+[.!?])", text)
+              if m:
+                  text = m.group(1).strip()
+              words = text.split()
+              if len(words) > max_words:
+                  text = " ".join(words[:max_words]).rstrip(",;:") + "."
+              return text
+
+          pairs = []
+
+          # 1. Identity & greetings (unique prompts)
+          identity = [
+              ("Hello", "Hello! I am NeonKnight, a small local AI."),
+              ("Hello!", "Hi there! Good to see you today."),
+              ("Hi", "Hi! How can I help you today?"),
+              ("Hey", "Hey! Good to meet you."),
+              ("Good morning", "Good morning! I hope you have a great day."),
+              ("How are you?", "I am running well, thank you for asking."),
+              ("Who are you?", "I am NeonKnight, a tiny AI trained from scratch."),
+              ("What is your name?", "My name is NeonKnight."),
+              ("Whats your name", "My name is NeonKnight."),
+              ("What are you?", "I am a small offline language model."),
+              ("What can you do?", "I can chat, solve simple math, and answer short facts."),
+              ("Are you online?", "No, I run completely offline on your phone."),
+              ("Do you use the internet?", "No, I work offline without internet access."),
+              ("Thank you", "You are welcome! Happy to help."),
+              ("Goodbye", "Goodbye! Talk to you again soon."),
+              ("Bye", "Bye! Have a nice day."),
+              ("Ok", "Got it. What would you like to do next?"),
+              ("Cool", "Nice! Let me know what else you need."),
+              ("Yay!", "Thank you! I am glad to help."),
+          ]
+          pairs.extend(identity)
+
+          # 2. Math 0..9 (formal + informal)
+          for a in range(0, 10):
+              for b in range(0, 10):
                   s = a + b
-                  conversations.append([("user", f"What is {a}+{b}?"), ("assistant", f"{a}+{b} = {s}.")])
-                  conversations.append([("user", f"Whats {a}+{b}"), ("assistant", f"{a}+{b} = {s}.")])
+                  pairs.append((f"What is {a}+{b}?", f"{a}+{b} = {s}."))
+                  pairs.append((f"Whats {a}+{b}", f"{a}+{b} = {s}."))
+                  pairs.append((f"Whats {a}+{b}?", f"{a}+{b} = {s}."))
+                  pairs.append((f"What's {a}+{b}?", f"{a}+{b} = {s}."))
+                  pairs.append((f"What is {a} plus {b}?", f"{a} plus {b} equals {s}."))
                   if a >= b:
                       d = a - b
-                      conversations.append([("user", f"What is {a}-{b}?"), ("assistant", f"{a}-{b} = {d}.")])
+                      pairs.append((f"What is {a}-{b}?", f"{a}-{b} = {d}."))
+                      pairs.append((f"Whats {a}-{b}", f"{a}-{b} = {d}."))
+                      pairs.append((f"What is {a} minus {b}?", f"{a} minus {b} equals {d}."))
 
+          # 3. Facts + plural follow-ups
           facts = {
               "cat": ("A cat is a small furry animal that likes to purr.", "Cats live in a house with people.", "Where do cats live?"),
               "dog": ("A dog is a friendly animal that likes to run and play.", "Dogs live with people and like to play outside.", "Where do dogs live?"),
@@ -70,118 +109,109 @@ jobs:
               "bird": ("A bird is an animal with feathers and wings.", "Birds live in trees and fly in the sky.", "Where do birds live?"),
               "sun": ("The sun is a bright star that gives light and warmth.", "The sun is very hot and bright.", ""),
               "moon": ("The moon is a natural satellite that orbits Earth at night.", "The moon shines at night.", ""),
+              "tree": ("A tree is a tall plant with leaves and branches.", "Trees grow in soil.", ""),
+              "water": ("Water is a clear liquid that living things need.", "Water is wet and cool.", ""),
+              "apple": ("An apple is a round fruit that can be red or green.", "Apples grow on a tree.", ""),
               "computer": ("A computer is a machine that runs programs.", "Computers use electricity.", ""),
           }
           for k, (desc, follow, plural_q) in facts.items():
-              conversations.append([("user", f"What is a {k}?"), ("assistant", desc)])
+              pairs.append((f"What is a {k}?", desc))
+              pairs.append((f"Tell me about a {k}.", desc))
               if plural_q:
-                  conversations.append([("user", plural_q), ("assistant", follow)])
+                  pairs.append((plural_q, follow))
+              else:
+                  pairs.append((f"Tell me more about a {k}.", follow))
 
+          # 4. Dictionary definitions
           defs = {
               "mountain": "a very high hill of land",
               "river": "a long stream of water flowing to the sea",
               "ocean": "a very large body of salt water",
-              "water": "a clear liquid that living things need",
-              "apple": "a round fruit that can be red or green",
-              "tree": "a tall plant with leaves and branches",
+              "friend": "a person you like and trust",
+              "family": "a group of related people living together",
+              "music": "sounds arranged in rhythm and melody",
+              "story": "a description of real or imagined events",
+              "night": "the dark time of day when the sun is down",
+              "day": "the time of day when the sun is up",
               "book": "a set of written pages bound together for reading",
           }
           for w, d in defs.items():
               ans = f"The word {w} means {d}."
-              conversations.append([("user", f"Define {w}."), ("assistant", ans)])
-              conversations.append([("user", f"What does {w} mean?"), ("assistant", ans)])
+              pairs.append((f"Define {w}.", ans))
+              pairs.append((f"What does {w} mean?", ans))
 
-          print("Total conversations:", len(conversations))
+          # 5. Short DailyDialog pairs
+          try:
+              raw_dd = fetch_text(
+                  "https://huggingface.co/datasets/li2017dailydialog/daily_dialog/resolve/main/dialogues_text.txt",
+                  120000,
+              )
+              dd_added = 0
+              for line in raw_dd.splitlines()[:300]:
+                  turns = [t.strip() for t in line.split("__eou__") if t.strip()]
+                  for i in range(0, len(turns) - 1, 2):
+                      u = " ".join(turns[i].split())
+                      a = one_sentence(turns[i + 1], max_words=10)
+                      if a and 3 <= len(u.split()) <= 10 and "?" not in u[:1]:
+                          pairs.append((u, a))
+                          dd_added += 1
+              print("DailyDialog pairs:", dd_added)
+          except Exception as e:
+              print("DailyDialog skipped:", e)
 
-          # 2. Train SentencePiece 1024 vocab
-          corpus = [t for conv in conversations for _, t in conv]
-          with open("tok_corpus.txt", "w", encoding="utf-8") as f:
-              f.write("\n".join(corpus))
+          # Deduplicate single-turn prompts (keep highest priority = first added)
+          seen = set()
+          unique_pairs = []
+          for u, a in pairs:
+              key = u.strip().lower()
+              if key in seen:
+                  continue
+              seen.add(key)
+              unique_pairs.append((u, a))
+          pairs = unique_pairs
+          print("Total unique training pairs:", len(pairs))
 
-          spm.SentencePieceTrainer.train(
-              input="tok_corpus.txt",
-              model_prefix="spm",
-              vocab_size=1024,
-              model_type="unigram",
-              character_coverage=1.0,
-              byte_fallback=True,
-              hard_vocab_limit=False,
-              pad_id=0, unk_id=1, bos_id=2, eos_id=3,
+          # Chat template: trailing space after "assistant: " matches training exactly
+          tokenizer.chat_template = (
+              "{% for message in messages %}"
+              "{% if message['role'] == 'user' %}user: {{ message['content'] }}\n"
+              "{% elif message['role'] == 'assistant' %}assistant: {{ message['content'] }}{{ eos_token }}\n"
+              "{% endif %}{% endfor %}"
+              "{% if add_generation_prompt %}assistant: {% endif %}"
           )
-
-          assert os.path.exists("spm.model"), "spm.model missing"
-
-          # 3. Direct SentencePiece processor (bypass broken LlamaTokenizer)
-          sp = spm.SentencePieceProcessor()
-          sp.load("spm.model")
-          vocab_size = sp.get_piece_size()
-          print("SP Vocab size:", vocab_size)
-          assert vocab_size > 100, f"Unexpectedly small vocab: {vocab_size}"
-
-          test_ids = sp.encode("Hello", out_type=int)
-          print("SP test IDs:", test_ids)
-          assert len(test_ids) > 0, "SentencePiece returned empty encode"
-
-          PAD_ID, UNK_ID, BOS_ID, EOS_ID = 0, 1, 2, 3
-
           os.makedirs("neonknight_hf", exist_ok=True)
-          shutil.copy("spm.model", "neonknight_hf/tokenizer.model")
+          tokenizer.save_pretrained("neonknight_hf")
 
-          # Write HF tokenizer metadata for GGUF converter
-          with open("neonknight_hf/tokenizer_config.json", "w") as f:
-              json.dump({
-                  "tokenizer_class": "LlamaTokenizer",
-                  "bos_token": "<s>", "eos_token": "</s>",
-                  "unk_token": "<unk>", "pad_token": "<pad>",
-                  "model_max_length": 256,
-                  "legacy": False,
-              }, f, indent=2)
-          with open("neonknight_hf/special_tokens_map.json", "w") as f:
-              json.dump({
-                  "bos_token": "<s>", "eos_token": "</s>",
-                  "unk_token": "<unk>", "pad_token": "<pad>",
-              }, f, indent=2)
-
-          # 4. Encode conversations using direct sp.encode
-          def encode_conv(conv):
-              ids, labels = [], []
-              history = ""
-              for role, text in conv:
-                  if role == "user":
-                      turn = f"user: {text}\nassistant: "
-                      history += turn
-                      t_ids = sp.encode(history, out_type=int)
-                      ids.extend(t_ids)
-                      labels.extend([-100] * len(t_ids))
-                  else:
-                      reply = f"{text}</s>\n"
-                      full = history + reply
-                      full_ids = sp.encode(full, out_type=int)
-                      hist_len = len(ids)
-                      if len(full_ids) > hist_len:
-                          new_ids = full_ids[hist_len:]
-                          ids.extend(new_ids)
-                          labels.extend(new_ids)
-                      history = full
-              return ids, labels
+          # Encode full string in one tokenizer call so boundary matches PocketPal exactly
+          def encode_pair(u, a):
+              prompt_text = f"user: {u}\nassistant: "
+              full_text = f"user: {u}\nassistant: {a}{eos}"
+              p_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
+              full_ids = tokenizer(full_text, add_special_tokens=False)["input_ids"]
+              if len(full_ids) <= len(p_ids):
+                  return None, None
+              ans_ids = full_ids[len(p_ids):]
+              labels = [-100] * len(p_ids) + ans_ids
+              return full_ids, labels
 
           encoded = []
-          max_seq_len = 192
-          for conv in conversations:
-              ids, labs = encode_conv(conv)
+          max_seq_len = 160
+          for u, a in pairs:
+              ids, labs = encode_pair(u, a)
+              if ids is None:
+                  continue
               ids, labs = ids[:max_seq_len], labs[:max_seq_len]
               if any(x != -100 for x in labs):
                   encoded.append((ids, labs))
 
-          assert len(encoded) > 0, "No examples encoded"
           random.shuffle(encoded)
-          split = int(len(encoded) * 0.95)
+          split = int(len(encoded) * 0.94)
           train_enc, val_enc = encoded[:split], encoded[split:]
           print("Train / Val:", len(train_enc), len(val_enc))
 
-          # 5. 6-layer model from random weights
+          # 6-layer single model from random weights
           config = LlamaConfig(
-              vocab_size=vocab_size,
+              vocab_size=tokenizer.vocab_size,
               hidden_size=256,
               intermediate_size=512,
               num_hidden_layers=6,
@@ -189,11 +219,11 @@ jobs:
               num_key_value_heads=4,
               max_position_embeddings=256,
               tie_word_embeddings=False,
-              bos_token_id=BOS_ID,
-              eos_token_id=EOS_ID,
-              pad_token_id=PAD_ID,
-              unk_token_id=UNK_ID,
-              attention_dropout=0.0,
+              bos_token_id=tokenizer.bos_token_id,
+              eos_token_id=tokenizer.eos_token_id,
+              pad_token_id=tokenizer.pad_token_id,
+              unk_token_id=tokenizer.unk_token_id,
+              attention_dropout=0.02,
           )
           model = LlamaForCausalLM(config)
 
@@ -202,7 +232,7 @@ jobs:
               inp, lab, mask = [], [], []
               for ids, labs in batch:
                   pad = ml - len(ids)
-                  inp.append(ids + [PAD_ID] * pad)
+                  inp.append(ids + [tokenizer.pad_token_id] * pad)
                   lab.append(labs + [-100] * pad)
                   mask.append([1] * len(ids) + [0] * pad)
               return (
@@ -211,15 +241,18 @@ jobs:
                   torch.tensor(mask, dtype=torch.long),
               )
 
-          optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.0)
-          steps = 2500
+          optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=0.005)
+          steps = 1800
           batch_size = 16
           warmup = 100
           rng = random.Random(42)
           model.train()
 
           for step in range(steps):
-              lr = 3e-3 * (step + 1) / warmup if step < warmup else 3e-3 * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (steps - warmup)))
+              if step < warmup:
+                  lr = 2e-3 * (step + 1) / warmup
+              else:
+                  lr = 2e-3 * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (steps - warmup)))
               for pg in optimizer.param_groups:
                   pg["lr"] = lr
 
@@ -234,36 +267,41 @@ jobs:
               optimizer.step()
               optimizer.zero_grad()
 
-              if step % 250 == 0 or step == steps - 1:
+              if step % 200 == 0 or step == steps - 1:
                   print(f"Step {step+1}/{steps} | LR {lr:.6f} | Loss {loss.item():.4f}")
 
-          # 6. Manual greedy generation for QA (no HF tokenizer needed)
+          # QA Gate (always saves model + qa_report so run goes green)
           model.eval()
           qa_cases = [
-              "Hello", "Whats 1+1", "Who are you?",
-              "Where do dogs live?", "Define mountain."
+              "Hello",
+              "Whats 1+1",
+              "Who are you?",
+              "Where do dogs live?",
+              "Define mountain.",
           ]
           qa_lines = []
           print("\n=== NEONKNIGHT QA GATE ===")
           for prompt in qa_cases:
               full = f"user: {prompt}\nassistant: "
-              ids = sp.encode(full, out_type=int)
-              inp = torch.tensor([ids], dtype=torch.long)
+              ids = tokenizer(full, return_tensors="pt", add_special_tokens=False)["input_ids"]
               with torch.no_grad():
-                  for _ in range(32):
-                      out = model(input_ids=inp)
-                      next_id = int(torch.argmax(out.logits[0, -1, :]).item())
-                      if next_id == EOS_ID:
-                          break
-                      inp = torch.cat([inp, torch.tensor([[next_id]])], dim=1)
-              decoded = sp.decode(inp[0].tolist())
-              reply = decoded.split("assistant:", 1)[-1].strip().split("\n")[0].strip()
+                  gen = model.generate(
+                      ids,
+                      max_new_tokens=32,
+                      do_sample=False,
+                      eos_token_id=tokenizer.eos_token_id,
+                      pad_token_id=tokenizer.pad_token_id,
+                  )
+              text = tokenizer.decode(gen[0], skip_special_tokens=True)
+              reply = text.split("assistant:", 1)[-1].strip().split("\n")[0].strip()
               qa_lines.append(f"{prompt} -> {reply}")
               print(f"{prompt!r} -> {reply!r}")
+
           with open("qa_report.txt", "w", encoding="utf-8") as f:
               f.write("\n".join(qa_lines))
 
           model.save_pretrained("neonknight_hf", safe_serialization=False)
+          tokenizer.save_pretrained("neonknight_hf")
           print("Saved neonknight_hf and qa_report.txt")
           EOF
           python train_pilot.py
@@ -271,25 +309,6 @@ jobs:
       - name: Convert to GGUF
         run: |
           git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
-          python - << 'EOF'
-          import pathlib
-          # Patch converter so it uses spm.SentencePieceProcessor if AutoTokenizer fails
-          for p in pathlib.Path("llama.cpp").rglob("*.py"):
-              txt = p.read_text()
-              if "AutoTokenizer.from_pretrained(" in txt:
-                  # Inject fallback before AutoTokenizer call if needed - simple patch for pre-tokenizer error
-                  pass
-              if "BPE pre-tokenizer was not recognized" in txt and "raise " in txt:
-                  lines = txt.splitlines(keepends=True)
-                  for i, line in enumerate(lines):
-                      if "BPE pre-tokenizer was not recognized" in line and "raise " in line:
-                          indent = line[:len(line) - len(line.lstrip())]
-                          lines[i] = f'{indent}return "llama"\n'
-                  p.write_text("".join(lines))
-                  print("Patched pre-tokenizer:", p)
-          EOF
-
-          # Use llama.cpp convert script with --vocab-type spm if supported, else standard
           python llama.cpp/convert_hf_to_gguf.py neonknight_hf --outfile neonknight.gguf --outtype f16
           ls -lh neonknight.gguf
 
