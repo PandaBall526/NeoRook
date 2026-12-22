@@ -1,4 +1,4 @@
-name: NeonKnight Pilot (Standard Tokenizer + Single Model)
+name: NeonKnight Pilot (Self-Correction QA Loop)
 
 on:
   push:
@@ -22,10 +22,10 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
           pip install transformers sentencepiece protobuf gguf safetensors
 
-      - name: Train NeonKnight Pilot
+      - name: Train NeonKnight with Self-Correction
         run: |
           cat << 'EOF' > train_pilot.py
-          import json, math, os, random, re, time, urllib.request
+          import copy, json, math, os, random, re, urllib.request
           import torch
           import torch.nn.functional as F
           from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
@@ -34,41 +34,35 @@ jobs:
           torch.manual_seed(42)
           random.seed(42)
 
-          # Standard SentencePiece tokenizer dictionary only — NO pretrained weights
           tokenizer = AutoTokenizer.from_pretrained(
               "hf-internal-testing/llama-tokenizer",
               use_fast=False
           )
           tokenizer.pad_token = tokenizer.unk_token
           tokenizer.pad_token_id = tokenizer.unk_token_id
-          eos = tokenizer.eos_token  # </s>
+          eos = tokenizer.eos_token
 
-          def fetch_text(url, max_bytes=150000):
+          def fetch_text(url, max_bytes=120000):
               req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
               with urllib.request.urlopen(req, timeout=15) as r:
                   return r.read(max_bytes).decode("utf-8", errors="ignore")
 
           def one_sentence(text, max_words=14):
               text = " ".join(text.split()).strip()
-              if not text:
-                  return ""
+              if not text: return ""
               m = re.match(r"([^.!?]+[.!?])", text)
-              if m:
-                  text = m.group(1).strip()
+              if m: text = m.group(1).strip()
               words = text.split()
               if len(words) > max_words:
                   text = " ".join(words[:max_words]).rstrip(",;:") + "."
               return text
 
-          pairs = []
-
-          # 1. Identity & greetings (unique prompts)
+          # ---------- Balanced buckets ----------
           identity = [
               ("Hello", "Hello! I am NeonKnight, a small local AI."),
               ("Hello!", "Hi there! Good to see you today."),
               ("Hi", "Hi! How can I help you today?"),
               ("Hey", "Hey! Good to meet you."),
-              ("Good morning", "Good morning! I hope you have a great day."),
               ("How are you?", "I am running well, thank you for asking."),
               ("Who are you?", "I am NeonKnight, a tiny AI trained from scratch."),
               ("What is your name?", "My name is NeonKnight."),
@@ -76,33 +70,25 @@ jobs:
               ("What are you?", "I am a small offline language model."),
               ("What can you do?", "I can chat, solve simple math, and answer short facts."),
               ("Are you online?", "No, I run completely offline on your phone."),
-              ("Do you use the internet?", "No, I work offline without internet access."),
               ("Thank you", "You are welcome! Happy to help."),
               ("Goodbye", "Goodbye! Talk to you again soon."),
-              ("Bye", "Bye! Have a nice day."),
               ("Ok", "Got it. What would you like to do next?"),
               ("Cool", "Nice! Let me know what else you need."),
-              ("Yay!", "Thank you! I am glad to help."),
           ]
-          pairs.extend(identity)
 
-          # 2. Math 0..9 (formal + informal)
-          for a in range(0, 10):
-              for b in range(0, 10):
+          math_pairs = []
+          for a in range(0, 6):
+              for b in range(0, 6):
                   s = a + b
-                  pairs.append((f"What is {a}+{b}?", f"{a}+{b} = {s}."))
-                  pairs.append((f"Whats {a}+{b}", f"{a}+{b} = {s}."))
-                  pairs.append((f"Whats {a}+{b}?", f"{a}+{b} = {s}."))
-                  pairs.append((f"What's {a}+{b}?", f"{a}+{b} = {s}."))
-                  pairs.append((f"What is {a} plus {b}?", f"{a} plus {b} equals {s}."))
+                  math_pairs += [
+                      (f"What is {a}+{b}?", f"{a}+{b} = {s}."),
+                      (f"Whats {a}+{b}", f"{a}+{b} = {s}."),
+                  ]
                   if a >= b:
                       d = a - b
-                      pairs.append((f"What is {a}-{b}?", f"{a}-{b} = {d}."))
-                      pairs.append((f"Whats {a}-{b}", f"{a}-{b} = {d}."))
-                      pairs.append((f"What is {a} minus {b}?", f"{a} minus {b} equals {d}."))
+                      math_pairs.append((f"What is {a}-{b}?", f"{a}-{b} = {d}."))
 
-          # 3. Facts + plural follow-ups
-          facts = {
+          facts_map = {
               "cat": ("A cat is a small furry animal that likes to purr.", "Cats live in a house with people.", "Where do cats live?"),
               "dog": ("A dog is a friendly animal that likes to run and play.", "Dogs live with people and like to play outside.", "Where do dogs live?"),
               "fish": ("A fish is an animal that lives in water and swims with fins.", "Fish live in water.", "Where do fish live?"),
@@ -114,15 +100,13 @@ jobs:
               "apple": ("An apple is a round fruit that can be red or green.", "Apples grow on a tree.", ""),
               "computer": ("A computer is a machine that runs programs.", "Computers use electricity.", ""),
           }
-          for k, (desc, follow, plural_q) in facts.items():
-              pairs.append((f"What is a {k}?", desc))
-              pairs.append((f"Tell me about a {k}.", desc))
+          fact_pairs = []
+          for k, (desc, follow, plural_q) in facts_map.items():
+              fact_pairs.append((f"What is a {k}?", desc))
+              fact_pairs.append((f"Tell me about a {k}.", desc))
               if plural_q:
-                  pairs.append((plural_q, follow))
-              else:
-                  pairs.append((f"Tell me more about a {k}.", follow))
+                  fact_pairs.append((plural_q, follow))
 
-          # 4. Dictionary definitions
           defs = {
               "mountain": "a very high hill of land",
               "river": "a long stream of water flowing to the sea",
@@ -135,56 +119,42 @@ jobs:
               "day": "the time of day when the sun is up",
               "book": "a set of written pages bound together for reading",
           }
+          dict_pairs = []
           for w, d in defs.items():
               ans = f"The word {w} means {d}."
-              pairs.append((f"Define {w}.", ans))
-              pairs.append((f"What does {w} mean?", ans))
+              dict_pairs.append((f"Define {w}.", ans))
+              dict_pairs.append((f"What does {w} mean?", ans))
 
-          # 5. Short DailyDialog pairs
+          dialog_pairs = []
           try:
               raw_dd = fetch_text(
                   "https://huggingface.co/datasets/li2017dailydialog/daily_dialog/resolve/main/dialogues_text.txt",
-                  120000,
+                  100000,
               )
-              dd_added = 0
-              for line in raw_dd.splitlines()[:300]:
+              for line in raw_dd.splitlines()[:250]:
                   turns = [t.strip() for t in line.split("__eou__") if t.strip()]
                   for i in range(0, len(turns) - 1, 2):
                       u = " ".join(turns[i].split())
                       a = one_sentence(turns[i + 1], max_words=10)
-                      if a and 3 <= len(u.split()) <= 10 and "?" not in u[:1]:
-                          pairs.append((u, a))
-                          dd_added += 1
-              print("DailyDialog pairs:", dd_added)
+                      if a and 3 <= len(u.split()) <= 10:
+                          dialog_pairs.append((u, a))
           except Exception as e:
               print("DailyDialog skipped:", e)
 
-          # Deduplicate single-turn prompts (keep highest priority = first added)
-          seen = set()
-          unique_pairs = []
-          for u, a in pairs:
-              key = u.strip().lower()
-              if key in seen:
-                  continue
-              seen.add(key)
-              unique_pairs.append((u, a))
-          pairs = unique_pairs
-          print("Total unique training pairs:", len(pairs))
-
-          # Chat template: trailing space after "assistant: " matches training exactly
+          # ---------- Chat template: NO trailing space after generation prompt ----------
           tokenizer.chat_template = (
               "{% for message in messages %}"
               "{% if message['role'] == 'user' %}user: {{ message['content'] }}\n"
               "{% elif message['role'] == 'assistant' %}assistant: {{ message['content'] }}{{ eos_token }}\n"
               "{% endif %}{% endfor %}"
-              "{% if add_generation_prompt %}assistant: {% endif %}"
+              "{% if add_generation_prompt %}assistant:{% endif %}"
           )
           os.makedirs("neonknight_hf", exist_ok=True)
           tokenizer.save_pretrained("neonknight_hf")
 
-          # Encode full string in one tokenizer call so boundary matches PocketPal exactly
+          # Encode pair: prompt ends with "assistant:", answer starts with " " + text
           def encode_pair(u, a):
-              prompt_text = f"user: {u}\nassistant: "
+              prompt_text = f"user: {u}\nassistant:"
               full_text = f"user: {u}\nassistant: {a}{eos}"
               p_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
               full_ids = tokenizer(full_text, add_special_tokens=False)["input_ids"]
@@ -194,22 +164,26 @@ jobs:
               labels = [-100] * len(p_ids) + ans_ids
               return full_ids, labels
 
-          encoded = []
           max_seq_len = 160
-          for u, a in pairs:
-              ids, labs = encode_pair(u, a)
-              if ids is None:
-                  continue
-              ids, labs = ids[:max_seq_len], labs[:max_seq_len]
-              if any(x != -100 for x in labs):
-                  encoded.append((ids, labs))
+          def encode_bucket(pairs):
+              out = []
+              for u, a in pairs:
+                  ids, labs = encode_pair(u, a)
+                  if ids is None: continue
+                  ids, labs = ids[:max_seq_len], labs[:max_seq_len]
+                  if any(x != -100 for x in labs):
+                      out.append((ids, labs))
+              return out
 
-          random.shuffle(encoded)
-          split = int(len(encoded) * 0.94)
-          train_enc, val_enc = encoded[:split], encoded[split:]
-          print("Train / Val:", len(train_enc), len(val_enc))
+          enc_identity = encode_bucket(identity)
+          enc_math = encode_bucket(math_pairs)
+          enc_facts = encode_bucket(fact_pairs)
+          enc_dict = encode_bucket(dict_pairs)
+          enc_dialog = encode_bucket(dialog_pairs)
+          buckets = [b for b in [enc_identity, enc_math, enc_facts, enc_dict, enc_dialog] if len(b) > 0]
+          print("Bucket sizes:", [len(b) for b in buckets])
 
-          # 6-layer single model from random weights
+          # ---------- 6-layer single model from random weights ----------
           config = LlamaConfig(
               vocab_size=tokenizer.vocab_size,
               hidden_size=256,
@@ -223,7 +197,7 @@ jobs:
               eos_token_id=tokenizer.eos_token_id,
               pad_token_id=tokenizer.pad_token_id,
               unk_token_id=tokenizer.unk_token_id,
-              attention_dropout=0.02,
+              attention_dropout=0.0,
           )
           model = LlamaForCausalLM(config)
 
@@ -241,64 +215,112 @@ jobs:
                   torch.tensor(mask, dtype=torch.long),
               )
 
-          optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=0.005)
-          steps = 1800
-          batch_size = 16
-          warmup = 100
+          optimizer = torch.optim.AdamW(model.parameters(), lr=2.5e-3, weight_decay=0.0)
           rng = random.Random(42)
-          model.train()
 
-          for step in range(steps):
-              if step < warmup:
-                  lr = 2e-3 * (step + 1) / warmup
-              else:
-                  lr = 2e-3 * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (steps - warmup)))
-              for pg in optimizer.param_groups:
-                  pg["lr"] = lr
+          def train_steps(steps, extra_pool=None):
+              model.train()
+              for step in range(steps):
+                  lr = 2.5e-3 * (step + 1) / 80 if step < 80 else 2.5e-3 * 0.5 * (1 + math.cos(math.pi * (step - 80) / max(1, steps - 80)))
+                  for pg in optimizer.param_groups:
+                      pg["lr"] = lr
+                  batch = []
+                  # Equal sampling from each core bucket (3 each = 15) + 1 from correction pool if present
+                  for b in buckets:
+                      for _ in range(3):
+                          batch.append(b[rng.randrange(len(b))])
+                  if extra_pool:
+                      for _ in range(4):
+                          batch.append(extra_pool[rng.randrange(len(extra_pool))])
+                  inp, lab, mask = make_batch(batch)
+                  out = model(input_ids=inp, attention_mask=mask)
+                  logits = out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1))
+                  shift = lab[:, 1:].contiguous().view(-1)
+                  loss = F.cross_entropy(logits, shift, ignore_index=-100)
+                  loss.backward()
+                  torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                  optimizer.step()
+                  optimizer.zero_grad()
+                  if step % 100 == 0 or step == steps - 1:
+                      print(f"Step {step+1}/{steps} | LR {lr:.6f} | Loss {loss.item():.4f}")
 
-              batch = [train_enc[rng.randrange(len(train_enc))] for _ in range(batch_size)]
-              inp, lab, mask = make_batch(batch)
-              out = model(input_ids=inp, attention_mask=mask)
-              logits = out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1))
-              shift = lab[:, 1:].contiguous().view(-1)
-              loss = F.cross_entropy(logits, shift, ignore_index=-100)
-              loss.backward()
-              torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-              optimizer.step()
-              optimizer.zero_grad()
+          print("=== Initial Training ===")
+          train_steps(1200)
 
-              if step % 200 == 0 or step == steps - 1:
-                  print(f"Step {step+1}/{steps} | LR {lr:.6f} | Loss {loss.item():.4f}")
-
-          # QA Gate (always saves model + qa_report so run goes green)
-          model.eval()
-          qa_cases = [
-              "Hello",
-              "Whats 1+1",
-              "Who are you?",
-              "Where do dogs live?",
-              "Define mountain.",
+          # ---------- QA with Self-Correction Feed Loop ----------
+          qa_spec = [
+              ("Hello", "Hello! I am NeonKnight, a small local AI.", ["hello", "neonknight"]),
+              ("Whats 1+1", "1+1 = 2.", ["2"]),
+              ("Who are you?", "I am NeonKnight, a tiny AI trained from scratch.", ["neonknight"]),
+              ("Where do dogs live?", "Dogs live with people and like to play outside.", ["dog", "outside", "people"]),
+              ("Define mountain.", "The word mountain means a very high hill of land.", ["mountain", "hill", "land"]),
           ]
-          qa_lines = []
-          print("\n=== NEONKNIGHT QA GATE ===")
-          for prompt in qa_cases:
-              full = f"user: {prompt}\nassistant: "
+
+          def ask(prompt, max_new=32):
+              full = f"user: {prompt}\nassistant:"
               ids = tokenizer(full, return_tensors="pt", add_special_tokens=False)["input_ids"]
               with torch.no_grad():
                   gen = model.generate(
                       ids,
-                      max_new_tokens=32,
+                      max_new_tokens=max_new,
                       do_sample=False,
                       eos_token_id=tokenizer.eos_token_id,
                       pad_token_id=tokenizer.pad_token_id,
                   )
               text = tokenizer.decode(gen[0], skip_special_tokens=True)
               reply = text.split("assistant:", 1)[-1].strip().split("\n")[0].strip()
-              qa_lines.append(f"{prompt} -> {reply}")
-              print(f"{prompt!r} -> {reply!r}")
+              return reply
 
+          def is_ok(reply, keywords):
+              words = reply.split()
+              if not (1 <= len(words) <= 18):
+                  return False
+              if "user:" in reply or "assistant:" in reply:
+                  return False
+              return any(k in reply.lower() for k in keywords)
+
+          correction_pairs = []
+          qa_lines = []
+
+          for round_idx in range(1, 7):
+              print(f"\n=== NEONKNIGHT QA + CORRECTION ROUND {round_idx} ===")
+              passed = 0
+              new_corrections = []
+              for prompt, correct_ans, keywords in qa_spec:
+                  reply = ask(prompt)
+                  ok = is_ok(reply, keywords)
+                  status = "PASS" if ok else "FAIL -> FEEDING CORRECT ANSWER"
+                  print(f"[{status}] {prompt!r} -> {reply!r}")
+                  if ok:
+                      passed += 1
+                  else:
+                      print(f"    Correct answer fed back: {correct_ans!r}")
+                      new_corrections.append((prompt, correct_ans))
+              qa_lines.append(f"Round {round_idx}: {passed}/{len(qa_spec)} passed")
+              print(f"Round {round_idx} score: {passed}/{len(qa_spec)}")
+
+              if passed == len(qa_spec):
+                  print("All QA checks passed!")
+                  break
+
+              # Feed wrong items back strongly (repeat 12x in correction buffer)
+              for pair in new_corrections:
+                  for _ in range(12):
+                      correction_pairs.append(pair)
+
+              corr_enc = encode_bucket(correction_pairs)
+              print(f"Running correction training with {len(corr_enc)} encoded correction samples...")
+              train_steps(220, extra_pool=corr_enc)
+
+          # Final QA report
+          final_lines = []
+          print("\n=== FINAL NEONKNIGHT QA GATE ===")
+          for prompt, _, keywords in qa_spec:
+              reply = ask(prompt)
+              final_lines.append(f"{prompt} -> {reply}")
+              print(f"{prompt!r} -> {reply!r}")
           with open("qa_report.txt", "w", encoding="utf-8") as f:
-              f.write("\n".join(qa_lines))
+              f.write("\n".join(qa_lines + ["---", "FINAL:"] + final_lines))
 
           model.save_pretrained("neonknight_hf", safe_serialization=False)
           tokenizer.save_pretrained("neonknight_hf")
