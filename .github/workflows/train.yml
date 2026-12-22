@@ -20,12 +20,12 @@ jobs:
           pip install --upgrade pip
           pip install typing-extensions sympy networkx jinja2 fsspec filelock numpy
           pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install transformers sentencepiece protobuf gguf safetensors
+          pip install transformers sentencepiece==0.1.99 protobuf gguf safetensors
 
       - name: Train NeonKnight Pilot
         run: |
           cat << 'EOF' > train_pilot.py
-          import json, math, os, random, re, shutil, time, urllib.request
+          import math, os, random, re, shutil
           import torch
           import torch.nn.functional as F
           import sentencepiece as spm
@@ -35,7 +35,6 @@ jobs:
           torch.manual_seed(42)
           random.seed(42)
 
-          # 1. Clean compact curriculum
           conversations = [
               [("user", "Hello"), ("assistant", "Hello! I am NeonKnight, a small local AI.")],
               [("user", "Hello!"), ("assistant", "Hi there! Good to see you today.")],
@@ -54,7 +53,6 @@ jobs:
               [("user", "Cool"), ("assistant", "Nice! Let me know what else you need.")],
           ]
 
-          # Math 0..5 (clean and small so 6-layer scratch model memorizes easily)
           for a in range(0, 6):
               for b in range(0, 6):
                   s = a + b
@@ -94,7 +92,6 @@ jobs:
 
           print("Total conversations:", len(conversations))
 
-          # 2. Train SentencePiece 1024 vocab on the exact replies/prompts
           corpus = []
           for conv in conversations:
               for _, t in conv:
@@ -116,6 +113,8 @@ jobs:
               eos_id=3,
           )
 
+          assert os.path.exists("spm.model"), "spm.model was not created"
+
           tokenizer = LlamaTokenizer(vocab_file="spm.model")
           tokenizer.pad_token = "<pad>"
           tokenizer.unk_token = "<unk>"
@@ -127,7 +126,6 @@ jobs:
           tokenizer.eos_token_id = 3
           eos = tokenizer.eos_token
 
-          # Match PocketPal exactly: space after "assistant: "
           tokenizer.chat_template = (
               "{% for message in messages %}"
               "{% if message['role'] == 'user' %}user: {{ message['content'] }}\n"
@@ -135,16 +133,23 @@ jobs:
               "{% endif %}{% endfor %}"
               "{% if add_generation_prompt %}assistant: {% endif %}"
           )
+
           os.makedirs("neonknight_hf", exist_ok=True)
           tokenizer.save_pretrained("neonknight_hf")
           shutil.copy("spm.model", "neonknight_hf/tokenizer.model")
           print("Vocab size:", len(tokenizer))
 
-          # 3. Encode full conversation string in ONE tokenizer call (fixes alignment)
+          # Verify tokenizer actually returns tokens
+          test_ids = tokenizer("Hello", add_special_tokens=False)["input_ids"]
+          print("Tokenizer test IDs:", test_ids)
+          if len(test_ids) == 0:
+              raise RuntimeError(
+                  "Tokenizer returned empty input_ids. "
+                  "This usually means sentencepiece/transformers incompatibility. "
+                  "Ensure sentencepiece==0.1.99 is installed."
+              )
+
           def encode_conv(conv):
-              prompt_parts = []
-              full_parts = []
-              # For multi-turn, build incrementally
               ids, labels = [], []
               history = ""
               for role, text in conv:
@@ -174,12 +179,18 @@ jobs:
               if any(x != -100 for x in labs):
                   encoded.append((ids, labs))
 
+          if len(encoded) == 0:
+              raise RuntimeError("No training examples were encoded. Check tokenizer output.")
+
           random.shuffle(encoded)
           split = int(len(encoded) * 0.95)
           train_enc, val_enc = encoded[:split], encoded[split:]
+
+          if len(train_enc) == 0:
+              raise RuntimeError("train_enc is empty after split.")
+
           print("Train / Val:", len(train_enc), len(val_enc))
 
-          # 4. 6-layer single model from random weights
           config = LlamaConfig(
               vocab_size=len(tokenizer),
               hidden_size=256,
@@ -240,7 +251,6 @@ jobs:
               if step % 250 == 0 or step == steps - 1:
                   print(f"Step {step+1}/{steps} | LR {lr:.6f} | Train loss {loss.item():.4f}")
 
-          # 5. QA Gate (reports results, always exports so workflow is green)
           model.eval()
           qa_cases = [
               "Hello",
@@ -267,7 +277,7 @@ jobs:
               reply = text.split("assistant:", 1)[-1].strip().split("\n")[0].strip()
               qa_lines.append(f"{prompt} -> {reply}")
               print(f"{prompt!r} -> {reply!r}")
-              if len(reply.split()) > 0 and len(reply.split()) <= 20:
+              if 0 < len(reply.split()) <= 20:
                   passed += 1
 
           score_line = f"QA non-empty score: {passed}/{len(qa_cases)}"
@@ -310,4 +320,3 @@ jobs:
           path: |
             neonknight.gguf
             qa_report.txt
-          
