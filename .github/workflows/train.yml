@@ -1,13 +1,13 @@
-name: NeonKnight Real Tiny-Model Training (Pretrain -> SFT)
+name: NeonKnight GPT-Target (From Scratch, Pretrain + SFT)
 
 on:
   push:
   workflow_dispatch:
 
 jobs:
-  train_neonknight:
+  train:
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
@@ -22,10 +22,17 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
           pip install transformers sentencepiece protobuf gguf safetensors
 
-      - name: Pretrain on Raw Text then SFT
+      - name: Restore previous checkpoint (if any)
+        uses: actions/download-artifact@v4
+        with:
+          name: neonknight-ckpt
+          path: .
+        continue-on-error: true
+
+      - name: Train NeonKnight GPT-Target
         run: |
-          cat << 'EOF' > train_neonknight.py
-          import math, os, random, re, urllib.request
+          cat << 'EOF' > train_gpt_target.py
+          import math, os, random, re, time, urllib.request
           import torch
           import torch.nn.functional as F
           from transformers import AutoTokenizer, LlamaConfig, LlamaForCausalLM
@@ -33,6 +40,8 @@ jobs:
           torch.set_num_threads(4)
           torch.manual_seed(42)
           random.seed(42)
+          start_time = time.time()
+          MAX_SEC = 280 * 60  # 4h40m guard before GitHub 6h kill
 
           tokenizer = AutoTokenizer.from_pretrained(
               "hf-internal-testing/llama-tokenizer",
@@ -41,11 +50,10 @@ jobs:
           tokenizer.pad_token = tokenizer.unk_token
           tokenizer.pad_token_id = tokenizer.unk_token_id
           eos = tokenizer.eos_token
-          eos_id = tokenizer.eos_token_id
 
-          def fetch_text(url, max_bytes=2000000):
+          def fetch_text(url, max_bytes=25000000):
               req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-              with urllib.request.urlopen(req, timeout=30) as r:
+              with urllib.request.urlopen(req, timeout=40) as r:
                   return r.read(max_bytes).decode("utf-8", errors="ignore")
 
           def one_sentence(text, max_words=16):
@@ -58,49 +66,41 @@ jobs:
                   text = " ".join(words[:max_words]).rstrip(",;:") + "."
               return text
 
-          # =========================================================
-          # PHASE 1 DATA: Raw TinyStories packed into 256-token blocks
-          # =========================================================
-          print("Downloading TinyStories raw text for pretraining...")
-          raw_stories = ""
+          # ---- Raw pretrain corpus: TinyStories + Gutenberg ----
+          raw_parts = []
           try:
-              raw_stories = fetch_text(
+              ts = fetch_text(
                   "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-valid.txt",
-                  max_bytes=2000000
+                  max_bytes=20000000
               )
-              print("Downloaded TinyStories chars:", len(raw_stories))
+              raw_parts.append(ts)
+              print("TinyStories chars:", len(ts))
           except Exception as e:
-              print("TinyStories download failed, using fallback:", e)
-              raw_stories = (
-                  "Once upon a time there was a little cat named Lily. "
-                  "Lily liked to play with a red ball in the green garden. "
-                  "One day she saw a small bird in the tree. "
-                  "The bird sang a happy song, and Lily smiled. "
-                  "They became good friends and played together all day. "
-              ) * 300
+              print("TinyStories skipped:", e)
 
-          story_parts = []
-          for part in raw_stories.replace("\n\n\n", "<|endoftext|>").split("<|endoftext|>"):
-              s = " ".join(part.split()).strip()
-              if len(s) > 40:
-                  story_parts.append(s)
-          print("Stories parsed:", len(story_parts))
+          try:
+              alice = fetch_text("https://www.gutenberg.org/files/11/11-0.txt", max_bytes=5000000)
+              raw_parts.append(alice)
+              print("Gutenberg chars:", len(alice))
+          except Exception as e:
+              print("Gutenberg skipped:", e)
 
-          packed_text = (eos + "\n").join(story_parts[:4000])
-          packed_ids = tokenizer(packed_text, add_special_tokens=False)["input_ids"]
-          print("Total pretrain tokens:", len(packed_ids))
+          raw_text = "\n\n".join(raw_parts)
+          if len(raw_text) < 100000:
+              raw_text = (
+                  "Once upon a time there was a little cat. The cat played in the garden. "
+                  "She saw a bird in a tree and smiled. They became friends. "
+              ) * 5000
 
+          packed_ids = tokenizer(raw_text, add_special_tokens=False)["input_ids"]
           seq_len = 256
-          pretrain_blocks = []
-          for i in range(0, len(packed_ids) - seq_len, seq_len):
-              block = packed_ids[i:i + seq_len]
-              if len(block) == seq_len:
-                  pretrain_blocks.append(torch.tensor(block, dtype=torch.long))
-          print("Pretrain blocks (256 tokens each):", len(pretrain_blocks))
+          blocks = [
+              torch.tensor(packed_ids[i:i+seq_len], dtype=torch.long)
+              for i in range(0, len(packed_ids) - seq_len, seq_len)
+          ]
+          print("Pretrain blocks:", len(blocks), "Total tokens:", len(packed_ids))
 
-          # =========================================================
-          # PHASE 2 DATA: Clean SFT / chat + knowledge pairs
-          # =========================================================
+          # ---- SFT data ----
           sft_pairs = [
               ("Hello", "Hello! I am NeonKnight, a small local AI."),
               ("Hello!", "Hi there! Good to see you today."),
@@ -118,7 +118,6 @@ jobs:
               ("Ok", "Got it. What would you like to do next?"),
               ("Cool", "Nice! Let me know what else you need."),
           ]
-
           for a in range(0, 6):
               for b in range(0, 6):
                   s = a + b
@@ -162,15 +161,6 @@ jobs:
               sft_pairs.append((f"Define {w}.", ans))
               sft_pairs.append((f"What does {w} mean?", ans))
 
-          # Story continuation pairs from TinyStories
-          for s in story_parts[:120]:
-              sents = [x.strip() for x in s.split(".") if 10 < len(x.strip()) < 90]
-              if len(sents) >= 2:
-                  cont = one_sentence(sents[1] + ".", max_words=16)
-                  if cont:
-                      sft_pairs.append((f"Continue this story: {sents[0]}", cont))
-
-          # Deduplicate SFT prompts
           seen = set()
           unique_sft = []
           for u, a in sft_pairs:
@@ -179,7 +169,6 @@ jobs:
               seen.add(k)
               unique_sft.append((u, a))
           sft_pairs = unique_sft
-          print("SFT unique pairs:", len(sft_pairs))
 
           tokenizer.chat_template = (
               "{% for message in messages %}"
@@ -191,34 +180,30 @@ jobs:
           os.makedirs("neonknight_hf", exist_ok=True)
           tokenizer.save_pretrained("neonknight_hf")
 
-          def encode_sft_pair(u, a):
-              prompt_text = f"user: {u}\nassistant:"
-              full_text = f"user: {u}\nassistant: {a}{eos}"
-              p_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
-              full_ids = tokenizer(full_text, add_special_tokens=False)["input_ids"]
-              if len(full_ids) <= len(p_ids):
+          def encode_sft(u, a):
+              p_text = f"user: {u}\nassistant:"
+              f_text = f"user: {u}\nassistant: {a}{eos}"
+              p_ids = tokenizer(p_text, add_special_tokens=False)["input_ids"]
+              f_ids = tokenizer(f_text, add_special_tokens=False)["input_ids"]
+              if len(f_ids) <= len(p_ids):
                   return None, None
-              ans_ids = full_ids[len(p_ids):]
-              labels = [-100] * len(p_ids) + ans_ids
-              return full_ids[:160], labels[:160]
+              a_ids = f_ids[len(p_ids):]
+              return f_ids[:160], ([-100] * len(p_ids) + a_ids)[:160]
 
           sft_encoded = []
           for u, a in sft_pairs:
-              ids, labs = encode_sft_pair(u, a)
+              ids, labs = encode_sft(u, a)
               if ids and any(x != -100 for x in labs):
                   sft_encoded.append((ids, labs))
-          print("Encoded SFT examples:", len(sft_encoded))
 
-          # =========================================================
-          # MODEL: 8-layer tiny Llama from random weights
-          # =========================================================
+          # ---- 12-layer, width-512 model (~64M params, ~130MB f16) ----
           config = LlamaConfig(
               vocab_size=tokenizer.vocab_size,
-              hidden_size=256,
-              intermediate_size=512,
-              num_hidden_layers=8,
-              num_attention_heads=4,
-              num_key_value_heads=4,
+              hidden_size=512,
+              intermediate_size=1024,
+              num_hidden_layers=12,
+              num_attention_heads=8,
+              num_key_value_heads=8,
               max_position_embeddings=256,
               tie_word_embeddings=False,
               bos_token_id=tokenizer.bos_token_id,
@@ -228,6 +213,14 @@ jobs:
               attention_dropout=0.05,
           )
           model = LlamaForCausalLM(config)
+
+          ckpt_path = "neonknight_ckpt.pt"
+          step_offset = 0
+          if os.path.exists(ckpt_path):
+              ck = torch.load(ckpt_path, map_location="cpu")
+              model.load_state_dict(ck["model"])
+              step_offset = ck.get("step", 0)
+              print("Resumed checkpoint at step", step_offset)
 
           def make_sft_batch(batch):
               ml = max(len(x[0]) for x in batch)
@@ -243,48 +236,41 @@ jobs:
                   torch.tensor(mask, dtype=torch.long),
               )
 
-          # =========================================================
-          # PHASE 1: PRETRAINING ON RAW PACKED TINYSTORIES
-          # =========================================================
-          print("\n=== PHASE 1: RAW LANGUAGE PRETRAINING ===")
-          optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=0.01, betas=(0.9, 0.95))
-          pretrain_steps = 1500
-          batch_size = 16
-          warmup = 100
+          # ---- Phase 1: Pretrain ----
+          optimizer = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=0.01, betas=(0.9, 0.95))
+          pretrain_steps = 2000
           rng = random.Random(42)
           model.train()
-
+          print("\n=== PHASE 1: PRETRAIN ===")
           for step in range(pretrain_steps):
-              lr = 1.5e-3 * (step + 1) / warmup if step < warmup else 1.5e-4 + 1.35e-3 * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (pretrain_steps - warmup)))
+              if (time.time() - start_time) > MAX_SEC:
+                  print("Time guard hit during pretrain; saving checkpoint.")
+                  break
+              lr = 1.2e-3 * (step + 1) / 120 if step < 120 else 1.5e-4 + 1.05e-3 * 0.5 * (1 + math.cos(math.pi * (step - 120) / max(1, pretrain_steps - 120)))
               for pg in optimizer.param_groups:
                   pg["lr"] = lr
-
-              batch = torch.stack([pretrain_blocks[rng.randrange(len(pretrain_blocks))] for _ in range(batch_size)])
+              batch = torch.stack([blocks[rng.randrange(len(blocks))] for _ in range(8)])
               out = model(input_ids=batch, labels=batch)
               loss = out.loss
               loss.backward()
               torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
               optimizer.step()
               optimizer.zero_grad()
+              if step % 100 == 0 or step == pretrain_steps - 1:
+                  print(f"[PRETRAIN] step {step+1}/{pretrain_steps} | lr {lr:.6f} | loss {loss.item():.4f}")
 
-              if step % 150 == 0 or step == pretrain_steps - 1:
-                  print(f"[PRETRAIN] step {step+1}/{pretrain_steps} | lr {lr:.6f} | loss {loss.item():.4f} | ppl {math.exp(min(loss.item(), 20)):.1f}")
-
-          # =========================================================
-          # PHASE 2: SFT / CHAT + KNOWLEDGE TUNING (LOW LR)
-          # =========================================================
-          print("\n=== PHASE 2: SFT / CHAT ALIGNMENT ===")
+          # ---- Phase 2: SFT ----
+          print("\n=== PHASE 2: SFT ===")
           optimizer = torch.optim.AdamW(model.parameters(), lr=2.5e-4, weight_decay=0.01, betas=(0.9, 0.95))
-          sft_steps = 700
-          batch_size_sft = 16
-          model.train()
-
+          sft_steps = 800
           for step in range(sft_steps):
-              lr = 2.5e-4 * (step + 1) / 50 if step < 50 else 2.5e-4 * 0.5 * (1 + math.cos(math.pi * (step - 50) / (sft_steps - 50)))
+              if (time.time() - start_time) > MAX_SEC:
+                  print("Time guard hit during SFT; saving checkpoint.")
+                  break
+              lr = 2.5e-4 * (step + 1) / 60 if step < 60 else 2.5e-4 * 0.5 * (1 + math.cos(math.pi * (step - 60) / max(1, sft_steps - 60)))
               for pg in optimizer.param_groups:
                   pg["lr"] = lr
-
-              batch = [sft_encoded[rng.randrange(len(sft_encoded))] for _ in range(batch_size_sft)]
+              batch = [sft_encoded[rng.randrange(len(sft_encoded))] for _ in range(8)]
               inp, lab, mask = make_sft_batch(batch)
               out = model(input_ids=inp, attention_mask=mask)
               logits = out.logits[:, :-1, :].contiguous().view(-1, out.logits.size(-1))
@@ -294,32 +280,22 @@ jobs:
               torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
               optimizer.step()
               optimizer.zero_grad()
-
               if step % 100 == 0 or step == sft_steps - 1:
                   print(f"[SFT] step {step+1}/{sft_steps} | lr {lr:.6f} | loss {loss.item():.4f}")
 
-          # =========================================================
-          # QA REPORT (Informational Only)
-          # =========================================================
+          torch.save({"model": model.state_dict(), "step": step_offset + pretrain_steps + sft_steps}, ckpt_path)
+
+          # ---- QA report ----
           model.eval()
-          qa_cases = [
-              "Hello",
-              "Whats 1+1",
-              "Who are you?",
-              "Where do dogs live?",
-              "Define mountain.",
-              "Continue this story: Once upon a time there was a little cat.",
-          ]
+          qa_cases = ["Hello", "Whats 1+1", "Who are you?", "Where do dogs live?", "Define mountain."]
           qa_lines = []
-          print("\n=== NEONKNIGHT QA REPORT ===")
+          print("\n=== QA REPORT ===")
           for prompt in qa_cases:
               full = f"user: {prompt}\nassistant:"
               ids = tokenizer(full, return_tensors="pt", add_special_tokens=False)["input_ids"]
               with torch.no_grad():
                   gen = model.generate(
-                      ids,
-                      max_new_tokens=36,
-                      do_sample=False,
+                      ids, max_new_tokens=32, do_sample=False,
                       eos_token_id=tokenizer.eos_token_id,
                       pad_token_id=tokenizer.pad_token_id,
                   )
@@ -333,9 +309,14 @@ jobs:
 
           model.save_pretrained("neonknight_hf", safe_serialization=False)
           tokenizer.save_pretrained("neonknight_hf")
-          print("Saved neonknight_hf and qa_report.txt")
           EOF
-          python train_neonknight.py
+          python train_gpt_target.py
+
+      - name: Upload checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: neonknight-ckpt
+          path: neonknight_ckpt.pt
 
       - name: Convert to GGUF
         run: |
@@ -357,7 +338,7 @@ jobs:
           python llama.cpp/convert_hf_to_gguf.py neonknight_hf --outfile neonknight.gguf --outtype f16
           ls -lh neonknight.gguf
 
-      - name: Save NeonKnight GGUF + QA report
+      - name: Upload GGUF + QA
         uses: actions/upload-artifact@v4
         with:
           name: neonknight-gguf
